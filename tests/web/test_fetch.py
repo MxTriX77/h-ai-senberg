@@ -56,6 +56,55 @@ async def test_local_address_refused(wcfg, url):
     assert p.reason == "a local or private address" and net.requests == [] and net.lookups == []
 
 
+@pytest.mark.parametrize("url", ["http://[::7f00:1]/", "http://[64:ff9b::a00:7]/"])
+async def test_reserved_address_refused(wcfg, url):
+    net = FakeWeb({url: page(ARTICLE_PAGE)})
+    assert (await get(wcfg, net, url)).reason == "a local or private address" and net.requests == []
+
+
+@pytest.mark.parametrize("address", ["::7f00:1", "64:ff9b::a00:7"])
+async def test_host_resolving_to_a_reserved_address_refused(wcfg, address):
+    net = FakeWeb({URL: page(ARTICLE_PAGE)}, hosts={"chem.example.org": [address]})
+    assert (await get(wcfg, net)).reason == "a local or private address" and net.requests == []
+
+
+async def test_international_host_checked_as_the_client_connects_to_it(wcfg):
+    # the OS lookup would encode faß.de as fass.de (IDNA 2003); the client connects to xn--fa-hia.de (IDNA 2008)
+    url = "http://faß.de/page"
+    net = FakeWeb({str(httpx.URL(url)): page(ARTICLE_PAGE)}, hosts={"fass.de": ["10.0.0.1"]})
+    p = await get(wcfg, net, url)
+    assert p.ok and net.lookups == ["xn--fa-hia.de"] and net.urls() == ["http://xn--fa-hia.de/page"]
+    net = FakeWeb({str(httpx.URL(url)): page(ARTICLE_PAGE)}, hosts={"xn--fa-hia.de": ["10.0.0.1"]})
+    assert (await get(wcfg, net, url)).reason == "a local or private address" and net.requests == []
+
+
+async def test_host_name_that_cannot_be_encoded(wcfg):
+    net = FakeWeb()
+    p = await get(wcfg, net, "http://xn--a.com/x")  # building the URL fails (no valid IDNA form)
+    assert p.reason.startswith("the host name cannot be looked up (") and p.body == "" and net.requests == []
+
+    async def idna_2003(host, port):  # what the system lookup does with a name it cannot encode
+        return [host.encode("idna").decode()]
+
+    async with http_client(wcfg.web, net.transport) as client:
+        p = await fetch(client, "http://a..b/x", wcfg.web, idna_2003)
+    assert p.reason.startswith("the host name cannot be looked up (") and net.requests == []
+
+
+async def test_charset_from_the_http_header(wcfg):
+    text = "<p>Этанол кипит при 78,37 °C.</p>"
+    net = FakeWeb({URL: lambda r: httpx.Response(200, headers={"content-type": "text/html; charset=windows-1251"},
+                                                 content=text.encode("windows-1251"))})
+    p = await get(wcfg, net)
+    assert p.ok and p.body == text
+
+
+async def test_no_charset_read_as_utf8(wcfg):
+    net = FakeWeb({URL: lambda r: httpx.Response(200, headers={"content-type": "text/html"},
+                                                 content="<p>Этанол</p>".encode("utf-8"))})
+    assert (await get(wcfg, net)).body == "<p>Этанол</p>"
+
+
 async def test_host_resolving_to_loopback_refused(wcfg):
     net = FakeWeb({URL: page(ARTICLE_PAGE)}, hosts={"chem.example.org": ["93.184.216.34", "127.0.0.1"]})
     assert (await get(wcfg, net)).reason == "a local or private address" and net.requests == []

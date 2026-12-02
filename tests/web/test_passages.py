@@ -20,6 +20,44 @@ def test_article_page_two_sections_and_nothing_else():
     assert MENU not in text and FOOTER not in text and "tracker" not in text
 
 
+TEASER_PAGE = f"""<html><body>
+<aside><article><p>Related: methanol, the simplest alcohol, in our next issue.</p></article></aside>
+<main><h2>Physical properties</h2><p>{PROPERTIES}</p><h2>Uses</h2><p>{USES}</p></main>
+</body></html>"""
+
+
+def test_teaser_article_does_not_hide_the_main_text():
+    found = page_passages(fetched(TEASER_PAGE), "Ethanol facts", 1200)
+    text = " ".join(p.text for p in found)
+    assert PROPERTIES in text and USES in text  # the first root (the teaser) holds under a third: the whole page
+
+
+def test_article_holding_most_of_the_text_is_kept_alone():
+    page = ARTICLE_PAGE.replace("<article>", "<p>A short line outside the article, about the site.</p><article>")
+    found = page_passages(fetched(page), "Ethanol facts", 1200)
+    assert [(p.heading, p.text) for p in found] == [("Physical properties", PROPERTIES), ("Uses", USES)]
+
+
+def test_headings_and_title_count_for_the_query():
+    body = ("<h2>Ethanol</h2><p>It boils at 78.37 °C at sea level, as the tables of most handbooks give it for dry"
+            " samples kept in sealed glass.</p>")
+    (p,) = page_passages(fetched(body), "Chemistry notes", 1200)
+    (kept,) = choose("ethanol boiling point", [p], 0.5, 4)  # the text alone shows one word of three
+    assert kept.score == 2 / 3 and kept.text == p.text
+    (titled,) = page_passages(fetched(body.replace("<h2>Ethanol</h2>", "")), "Ethanol", 1200)
+    assert choose("ethanol boiling point", [titled], 0.5, 4)
+    assert not choose("ethanol boiling point", [titled], 0.7, 4)
+
+
+def test_host_and_date_do_not_count_for_the_query():
+    (p,) = page_passages(fetched("<p>" + "Some text about nothing in particular, written at length. " * 3 + "</p>",
+                                 url="https://boiling.example.org/2026"), "", 1200)
+    assert p.title == "boiling.example.org" and choose("boiling 2026 point", [p], 0.1, 4)  # its title is its host
+    (p,) = page_passages(fetched("<p>" + "Some text about nothing in particular, written at length. " * 3 + "</p>",
+                                 url="https://boiling.example.org/2026"), "Notes", 1200)
+    assert not choose("boiling 2026 point", [p], 0.1, 4)  # neither the host nor the fetch date
+
+
 def test_record_fields_and_citation():
     first, second = page_passages(fetched(ARTICLE_PAGE), "Ethanol facts", 1200)
     assert first.web is True and first.domains == [] and first.collection == "chem.example.org"

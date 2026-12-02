@@ -14,6 +14,12 @@ from haisenberg.config import ConfigError, load_config
 from haisenberg.web.plugin import WebEvidence, WebResult
 
 
+def _at_least_one(text: str) -> int:
+    if not text.strip().isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number of at least 1")
+    return int(text)
+
+
 async def _search(web: WebEvidence, query: str, k: int | None) -> WebResult:
     try:
         return await web.search(query, k)
@@ -27,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("search", help="passages from the pages a web search finds (web.provider, web.mode)")
     p.add_argument("query")
-    p.add_argument("-k", type=int, help="maximum number of passages (default: web.passages)")
+    p.add_argument("-k", type=_at_least_one, help="maximum number of passages, at least 1 (default: web.passages)")
     p.add_argument("--json", action="store_true", help="print the passages and the notes as JSON")
     args = parser.parse_args(argv)
 

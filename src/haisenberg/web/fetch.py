@@ -67,19 +67,22 @@ def _public(address: str) -> bool:
     ip = ipaddress.ip_address(address.split("%")[0])  # an IPv6 zone index is not part of the address
     if ip.version == 6 and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
-    return ip.is_global and not ip.is_multicast  # not loopback, private, link-local, reserved or multicast
+    # not loopback, private, link-local, reserved (e.g. ::/8, which holds NAT64 and IPv4-compatible forms) or multicast
+    return ip.is_global and not ip.is_reserved and not ip.is_multicast
 
 
 async def _refused(url: httpx.URL, resolve: Resolver) -> str:
-    """Why the URL may not be fetched; '' if it may."""
+    """Why the URL may not be fetched; '' if it may. The name checked is the one the client connects to: an
+    international name in its ASCII form (IDNA 2008, as httpx encodes it), never the OS lookup's own encoding."""
     if url.scheme not in ("http", "https") or not url.host:
         return "not an http or https address"
+    host = url.raw_host.decode("ascii")
     try:
-        ipaddress.ip_address(url.host)  # an address written in the URL is not looked up
-        addresses = [url.host]
+        ipaddress.ip_address(host)  # an address written in the URL is not looked up
+        addresses = [host]
     except ValueError:
         try:
-            addresses = await resolve(url.host, url.port or (443 if url.scheme == "https" else 80))
+            addresses = await resolve(host, url.port or (443 if url.scheme == "https" else 80))
         except OSError as e:
             return f"the host does not resolve ({e})"
     if not addresses:
@@ -99,6 +102,8 @@ async def fetch(client: httpx.AsyncClient, url: str, cfg: WebConfig, resolve: Re
         page.reason = f"no page within {cfg.timeout_s:g} s"
     except (httpx.HTTPError, httpx.InvalidURL) as e:
         page.reason = f"{type(e).__name__}: {e}"
+    except UnicodeError as e:  # a host name with no ASCII form, from building the URL or from the lookup
+        page.reason = f"the host name cannot be looked up ({e})"
     if page.reason:
         page.body = ""
     return page

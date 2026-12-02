@@ -55,9 +55,26 @@ async def test_entries_without_a_web_url_left_out(wcfg):
     assert found == [SearchResult("https://a.example.org/1", "Kept", "x"), SearchResult("https://b.example.org/2", "", "")]
 
 
-@pytest.mark.parametrize("data", [{}, {"results": None}, {"results": "x"}, [], {"answers": []}])
-async def test_missing_results_give_none(wcfg, data):
-    assert await adapter(wcfg, answering(data)).search("q", 8) == []
+@pytest.mark.parametrize("data", [{}, {"results": None}, {"results": "x"}, [], {"answers": []}, {"results": []},
+                                  {"results": [{"url": "ftp://files.example.org/x"}]}])
+async def test_no_result_is_an_empty_answer(wcfg, data):
+    with pytest.raises(SearchError, match=r"^searxng: returned nothing$"):
+        await adapter(wcfg, answering(data)).search("q", 8)
+
+
+async def test_empty_answer_names_the_engines_not_responding(wcfg):
+    data = {"results": [], "unresponsive_engines": [["google", "too many requests"], ["brave", "timeout"], ["qwant"],
+                                                     "bing", 42, [7, "x"], ["mojeek", None]]}
+    with pytest.raises(SearchError) as e:
+        await adapter(wcfg, answering(data)).search("q", 8)
+    assert str(e.value) == ("searxng: returned nothing; engines not responding: google (too many requests), "
+                            "brave (timeout), qwant, bing, mojeek")
+
+
+@pytest.mark.parametrize("engines", [None, "google", {"google": "timeout"}, []])
+async def test_engines_read_defensively(wcfg, engines):
+    with pytest.raises(SearchError, match=r"^searxng: returned nothing$"):
+        await adapter(wcfg, answering({"results": [], "unresponsive_engines": engines})).search("q", 8)
 
 
 @pytest.mark.parametrize("net, note", [

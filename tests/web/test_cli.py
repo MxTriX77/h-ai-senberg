@@ -55,6 +55,13 @@ def test_k(net, capsys):
     assert len(json.loads(capsys.readouterr().out)["passages"]) == 1
 
 
+@pytest.mark.parametrize("k", ["0", "-1", "two"])
+def test_k_at_least_one(net, capsys, k):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["search", "ethanol", "-k", k])
+    assert e.value.code == 2 and "at least 1" in capsys.readouterr().err and net.requests == []
+
+
 def test_replay_miss(net, monkeypatch, capsys):
     monkeypatch.setenv("WEB_MODE", "replay")
     assert cli.main(["search", "boiling point of ethanol"]) == 0

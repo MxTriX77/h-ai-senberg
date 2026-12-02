@@ -55,7 +55,8 @@ class WebEvidence:
         """At most k (else web.passages) passages for the query, with the notes; never raises for the network."""
         query = " ".join(query.split())  # two spellings of a question are two searches; spacing is not one
         out = WebResult()
-        results = self.cache.search(self.web.provider, query, self.params)
+        key = (self.web.provider, query, self.params, self.web.results)
+        results = self.cache.search(*key)
         if results is None:
             if self.adapter is None:
                 out.misses += 1
@@ -66,8 +67,14 @@ class WebEvidence:
             except SearchError as e:  # the instance's state, not the web's: not cached
                 out.notes.append(str(e))
                 return out
-            self.cache.put_search(self.web.provider, query, self.params, results)
-        found = [p for result, page in await self._pages(results, out)
+            if not results:  # an adapter that returns no result instead of raising: not cached either
+                out.notes.append(f"{self.web.provider}: returned nothing")
+                return out
+            self.cache.put_search(*key, results)
+        firsts: dict[str, SearchResult] = {}
+        for r in results:
+            firsts.setdefault(r.url, r)  # a URL given twice counts once, at its first rank
+        found = [p for result, page in await self._pages(list(firsts.values()), out)
                  for p in page_passages(page, result.title, self.web.passage_chars)]
         out.passages = choose(query, found, self.min_share, k or self.web.passages)
         return out

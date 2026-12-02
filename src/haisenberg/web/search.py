@@ -24,12 +24,13 @@ class SearchResult:
 
 
 class SearchError(Exception):
-    """The provider failed (no answer, an error status, an answer that cannot be read); the message is the note."""
+    """The provider failed (no answer, an error status, an answer that cannot be read) or gave no result (its engines
+    may be throttled); the message is the note. Such a search is not cached."""
 
 
 class Adapter(Protocol):
     async def search(self, query: str, count: int) -> list[SearchResult]:
-        """At most `count` results, best first. Raises SearchError."""
+        """At most `count` results, best first. Raises SearchError, also when there is no result."""
         ...
 
 
@@ -57,12 +58,25 @@ def _text(value: Any) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
+def _engines(entries: Any) -> list[str]:
+    """The engines a SearXNG answer reports as not responding (`unresponsive_engines`, undocumented: entries seen as
+    [name, reason]; a bare name is taken too, anything else left out)."""
+    out = []
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, str):
+            out.append(e)
+        elif isinstance(e, list) and e and isinstance(e[0], str):
+            out.append(f"{e[0]} ({e[1]})" if len(e) > 1 and isinstance(e[1], str) and e[1] else e[0])
+    return out
+
+
 @register("searxng")
 class SearxngAdapter:
     """A SearXNG instance's JSON search API: GET {url}/search with q, format=json and the configured params. The
     instance answers 403 unless its settings.yml lists json under search.formats. The answer's shape is not
     documented, so it is read defensively: `results` (else none), and of each entry its `url` (an entry without an
-    http or https one is left out), `title` and `content` (missing: empty)."""
+    http or https one is left out), `title` and `content` (missing: empty). An answer without a result is an error
+    naming the engines it reports as not responding: a throttled instance answers that way."""
 
     def __init__(self, settings: dict[str, Any], client: httpx.AsyncClient):
         where = "web.providers.searxng"
@@ -94,4 +108,8 @@ class SearxngAdapter:
             for e in (entries if isinstance(entries, list) else [])
             if isinstance(e, dict) and is_web_url(e.get("url"))
         ]
+        if not found:
+            silent = _engines(data.get("unresponsive_engines") if isinstance(data, dict) else None)
+            raise SearchError("searxng: returned nothing" + (f"; engines not responding: {', '.join(silent)}"
+                                                             if silent else ""))
         return found[:count]
