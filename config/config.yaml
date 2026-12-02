@@ -385,6 +385,9 @@ tools:                                     # texts of the agent tools; which too
       id, the page it comes from and the date it was fetched. Use it for facts the offline sources do not hold.
     parameters:
       query: "A few keywords, as you would type them into a search engine."
+    none_left: >-                          # the result of a call once web.max_searches searches are made (no request)
+      No web search is left for this answer. Answer with the results you have, and say which parts come from
+      your own knowledge.
 
 verifier:                                  # claim checks on the draft; on/off: reasoning_policy.enable_multi_hop_verification
   judge_prompt: |
@@ -852,11 +855,19 @@ web:                                       # web evidence (D-066): search, page 
                                            # (layer `web`, needs `route_apply`), it is not chat, it needs outside facts
                                            # (facts) and the offline sources are unlikely to hold them (sources false).
                                            # The model is offered search_web (tools.search_web) instead of the store's
-                                           # tools; the claim judge checks the claims against the web passages they cite,
-                                           # with no re-search; a web source never corrects or removes a claim, and the
-                                           # route runs no evidence ledger. Off until its A/B; on in live mode, the
-                                           # model's queries go to the provider and result pages are fetched from their
-                                           # sites (one log line at start says so)
+                                           # tools; the claim judge checks the claims against the web passages the answer
+                                           # cites, with no re-search; a web source never corrects or removes a claim,
+                                           # and the route runs no evidence ledger. Off until its A/B; on in live mode,
+                                           # the model's queries go to the provider and result pages are fetched from
+                                           # their sites (one log line at start says so)
+  max_searches: 3                          # web searches of one answer, over every call of every round; a further call
+                                           # gets tools.search_web.none_left and makes no request
+  replace: {"<": "‹", ">": "›"}            # text -> its replacement in every web passage's text, title and headings,
+                                           # before anything reads it (the cache keeps the page as fetched): a chat
+                                           # template's control tokens (<|im_start|>) and a tool call written as text
+                                           # (<tool_call>) are built with these characters, so no page can write one
+                                           # into a prompt. The single angle quotation marks look alike. A profile for a
+                                           # template that marks its turns with other characters adds its own entries
   provider: "${WEB_PROVIDER:-searxng}"     # the search adapter, one of providers
   providers:                               # adapter name -> its settings (checked by the adapter)
     searxng:                               # a self-hosted SearXNG; its settings.yml must list json under search.formats

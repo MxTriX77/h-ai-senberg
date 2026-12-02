@@ -658,7 +658,10 @@ def log_scores(answer: str, draft: str, q: dict[str, Any], error: str | None, re
 
 async def run_one(agent: Agent | Bare, q: dict[str, Any], mode: str = "config", settings: Any = None) -> dict[str, Any]:
     """Run one item and return its log. `agent`: the suite's agent or the bare arm; `settings`: the config's
-    `evals` section (budgets, science tools, the code check); without it those measurements are left out."""
+    `evals` section (budgets, science tools, the code check); without it those measurements are left out. With the
+    layer `web` on (the agent's knowledge has the web plug-in), `web_misses` is the cache misses of the item's web
+    searches (replay mode); else null."""
+    web = isinstance(agent, Agent) and agent.knowledge.web is not None
     messages = [*q.get("turns", []), {"role": "user", "content": q["question"]}]
     t0, calls = time.monotonic(), agent.llm.calls
     answer = draft = trace = ""
@@ -696,6 +699,8 @@ async def run_one(agent: Agent | Bare, q: dict[str, Any], mode: str = "config", 
         "verification": report,
         "route": route,  # the router's route (haisenberg.router); None: the router off, the bare arm, a refusal
         "history": history,  # earlier messages given and kept (keep_conversation); None: off, the bare arm, a refusal
+        # misses of the web searches' cache (replay mode): a search that answered from nothing; None: the layer off
+        "web_misses": sum(s.get("misses", 0) for s in stage_log if s["kind"] == stages.TOOL) if web else None,
         "timings": timings,
         "model_calls": agent.llm.calls - calls,
         "chars": {"reasoning": len(trace), "draft": len(draft), "answer": len(answer)},
@@ -774,6 +779,8 @@ def summarize(logs: list[dict[str, Any]]) -> dict[str, Any]:
         "check_fixes": sum(c["fixed"] is not None for r in logs for c in r["verification"].get("checks", [])),
         **summary_blocks(logs),  # stages, request types, drift and code checks, for logs that have them
     }
+    if any(r.get("web_misses") is not None for r in logs):  # the layer web on: the web cache's misses
+        summary["web_misses"] = sum(r.get("web_misses") or 0 for r in logs)
     if conv := [r["conversation"] for r in logs if "conversation" in r]:
         summary["conversation"] = {"items": len(conv), **{k: sum(c[k] for c in conv) for k in conv[0]}}
     return summary
@@ -1007,6 +1014,9 @@ def main(argv: list[str] | None = None) -> int:
         print(summary_line(name, s))
     for kind, t in (summary["all"].get("request_types") or {}).items():
         print(budget_line(kind, t))
+    if misses := summary["all"].get("web_misses"):
+        print(f"web cache misses: {misses} (searches or pages the cache did not hold: those answers had nothing from"
+              " the web and used the model's own knowledge)")
     print(f"run: {folder}  (uv run python -m evals.report {run_id})")
     return 0
 

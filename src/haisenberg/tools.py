@@ -53,11 +53,13 @@ class Source:
 
 
 class Sources:
-    """The records retrieved for one answer, numbered S1, S2, ... in the order first seen."""
+    """The records retrieved for one answer, numbered S1, S2, ... in the order first seen, and how many web searches
+    the answer has made (Knowledge.run_web, at most web.max_searches)."""
 
     def __init__(self) -> None:
         self._by_key: dict[tuple, Source] = {}
         self.items: list[Source] = []
+        self.web_searches = 0
 
     def add(self, kind: str, record: Record, passage: str) -> tuple[Source, bool]:
         """(source, is_new); a record seen before (same citation URL and, for a literature passage, passage
@@ -127,7 +129,9 @@ class Knowledge:
                 self.tools.append(_tool(name, self.domains if kind == TEXT else None, cfg, literature=labelled))
         rounds = cfg.reasoning_policy.max_search_depth > 0
         self.web = web if web is not None and cfg.web.enabled and rounds and SEARCH_WEB not in off else None
-        self.web_chars = cfg.web.passage_chars
+        self.web_chars, self.max_searches = cfg.web.passage_chars, cfg.web.max_searches
+        web_text = cfg.tools.get(SEARCH_WEB)
+        self.none_left = web_text.none_left if web_text else ""  # the result once no web search is left
         if self.web is not None:  # after the store's tools, before the calculator's
             self.tools.append(_tool(SEARCH_WEB, None, cfg))
         built_in = self.available and CALCULATE in cfg.tools  # built in, next to the knowledge the store offers
@@ -193,8 +197,10 @@ class Knowledge:
     async def run_web(self, arguments: str, sources: Sources) -> tuple[str, list[str], list[str]]:
         """Run one search_web call through the web plug-in, as `run` runs a store search: (result text for the
         model, one line per result and one per note of the search for the reasoning, the passages' source ids). A
-        search that finds nothing or fails says so to the model; it never raises for the network. An open stage
-        log gets one `tool` record with the number of results and of cache misses (replay mode)."""
+        search that finds nothing or fails, for any reason, says so to the model and never raises (an error inside
+        the plug-in is logged). Once the answer has made web.max_searches searches (`sources.web_searches`), a call
+        gets tools.search_web.none_left and makes no request. An open stage log gets one `tool` record with the
+        number of results and of cache misses (replay mode)."""
         with stage("tool", TOOL, tool=SEARCH_WEB, arguments=arguments[:ARG_CHARS]) as record:
             result, lines, ids, misses = await self._run_web(arguments, sources)
             if record is not None:
@@ -217,10 +223,14 @@ class Knowledge:
                 why = "'query' must be a non-empty string"
         if why:
             return f"Error: {why}", [f"error: {why}"], [], 0
+        if sources.web_searches >= self.max_searches:
+            return self.none_left, [f"no web search left ({self.max_searches} made)"], [], 0
+        sources.web_searches += 1
         try:
             found = await self.web.search(query)
-        except OSError as e:  # the cache on disk; the network never raises here
-            return f"Nothing found for {query!r}.", [f"lookup failed: {e}", "nothing found"], [], 0
+        except Exception as e:  # inside the plug-in (the network itself never raises here): the answer goes on
+            log.exception("web search %r failed", query)
+            return f"Nothing found for {query!r}.", [f"lookup failed: {type(e).__name__}: {e}", "nothing found"], [], 0
         if not found.passages:
             return f"Nothing found for {query!r}.", [*found.notes, "nothing found"], [], found.misses
         blocks, lines, ids = [], [], []

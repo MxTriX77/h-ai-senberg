@@ -83,9 +83,10 @@ class Route:
         return [t for t in tools if kept(t["function"]["name"])]
 
     def may_search_web(self) -> bool:
-        """Whether this is the web route, where the web search may be offered (with web.enabled): not chat, it needs
-        facts from outside the conversation, and the offline sources are unlikely to hold them."""
-        return self.request_type != "chat" and self.facts and not self.sources
+        """Whether this is the web route, where the web search may be offered (with web.enabled): the router's own
+        route (a fallback never is, whatever routing.fallback holds: a failed router never leads to the web), not
+        chat, it needs facts from outside the conversation, and the offline sources are unlikely to hold them."""
+        return self.fallback is None and self.request_type != "chat" and self.facts and not self.sources
 
     def checks_claims(self) -> bool:
         """Whether the checks that belong to the store's subjects run on the answer (the domain checkers and the

@@ -210,16 +210,23 @@ class Agent:
         return [c for c in written if c["function"]["name"] == CALCULATE] if run else []
 
     async def _run_tool(self, messages: list[dict[str, Any]], call: dict[str, Any], sources: Sources,
-                        budget: int, tools: list[dict[str, Any]]) -> tuple[str, bool]:
+                        budget: int, tools: list[dict[str, Any]],
+                        round_tools: list[dict[str, Any]] | None = None) -> tuple[str, bool]:
         """Run one tool call and append its result, shortened to fit the prompt budget of the call that reads it:
         (the result lines for the reasoning, whether the result fitted). A configured tool that is not among the
         answer's tools (the route does not keep it) is not run: it gets the error of an unknown tool. The web search
-        is awaited, and runs only when it is among the answer's tools; elsewhere Knowledge.run answers it as an
-        unknown tool, as with the web off."""
+        is awaited, and runs only when the round offers it (`round_tools`, default the answer's tools: not in a
+        calculator-only round); where the answer has no web search, Knowledge.run answers it as an unknown tool, as
+        with the web off."""
         fn = call["function"]
         offered = [t["function"]["name"] for t in tools]
+        now = offered if round_tools is None else [t["function"]["name"] for t in round_tools]
         if fn["name"] == SEARCH_WEB and SEARCH_WEB in offered:
-            result, lines, _ = await self.knowledge.run_web(fn["arguments"], sources)
+            if SEARCH_WEB in now:
+                result, lines, _ = await self.knowledge.run_web(fn["arguments"], sources)
+            else:  # a round that does not offer it
+                why = f"unknown tool {SEARCH_WEB!r}; available: {', '.join(now) or 'none'}"  # Knowledge's wording
+                result, lines = f"Error: {why}", [f"error: {why}"]
         elif fn["name"] not in offered and fn["name"] != SEARCH_WEB and any(
                 t["function"]["name"] == fn["name"] for t in self.knowledge.tools):
             why = f"unknown tool {fn['name']!r}; available: {', '.join(offered) or 'none'}"  # Knowledge's wording
@@ -380,7 +387,7 @@ class Agent:
             for c in calls:
                 fn = c["function"]
                 yield {"reasoning_content": f"\n\n> {fn['name']}({_show_args(fn['arguments'])})\n"}
-                shown, fits = await self._run_tool(messages, c, sources, budget, tools)
+                shown, fits = await self._run_tool(messages, c, sources, budget, tools, offered)
                 room_left = room_left and fits  # a shortened result: no further tool rounds after this one
                 yield {"reasoning_content": shown}
             if final:

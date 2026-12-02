@@ -340,6 +340,7 @@ class ToolText(_Section):
     description: str
     parameters: dict[str, str] = {}
     literature: str = ""  # added to the description when a literature store is enabled (retrieval.label_sources)
+    none_left: str = ""  # the result of a call beyond the tool's limit (search_web: web.max_searches)
 
     @field_validator("description")
     @classmethod
@@ -514,6 +515,8 @@ class WebConfig(_Section):
     haisenberg.router.Route.may_search_web), a search provider, the page fetch's limits and the cache."""
 
     enabled: bool  # the search_web tool on the web route (layer `web`); needs tools.search_web
+    max_searches: PositiveInt  # web searches of one answer, over every call of every round
+    replace: dict[str, str] = {}  # text -> its replacement in every web passage's text, title and headings
     providers: dict[str, dict[str, Any]]  # adapter name -> its settings, checked by the adapter (haisenberg.web.search)
     provider: str  # the adapter in use, one of providers (declared after them: its check reads them)
     mode: Literal["live", "replay"]  # replay: only what the cache holds, no request leaves the machine
@@ -545,6 +548,13 @@ class WebConfig(_Section):
     def _not_empty(cls, v: str) -> str:
         if not v.strip():
             raise ValueError("must not be empty")
+        return v
+
+    @field_validator("replace")
+    @classmethod
+    def _replaced(cls, v: dict[str, str]) -> dict[str, str]:
+        if "" in v:
+            raise ValueError("an empty text cannot be replaced")
         return v
 
 
@@ -589,13 +599,14 @@ class Config(_Section):
 
     @model_validator(mode="after")
     def _web_tool_texts(self) -> Config:
-        """With web.enabled the search_web tool has its texts: a description and its query's."""
+        """With web.enabled the search_web tool has its texts: a description, its query's, and the result once no
+        search is left (none_left)."""
         from .tools import SEARCH_WEB
 
         text = self.tools.get(SEARCH_WEB)
-        if self.web.enabled and (text is None or "query" not in text.parameters):
-            raise ValueError(f"tools.{SEARCH_WEB}: web.enabled is on, so the tool needs its description and"
-                             " parameters.query")
+        if self.web.enabled and (text is None or "query" not in text.parameters or not text.none_left.strip()):
+            raise ValueError(f"tools.{SEARCH_WEB}: web.enabled is on, so the tool needs its description,"
+                             " parameters.query and none_left")
         return self
 
     @model_validator(mode="after")

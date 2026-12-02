@@ -1,7 +1,7 @@
 """The web cache on disk (web.cache_dir): searches by provider, query, parameters and the number of results asked,
 pages by URL, each with its date. A page that could not be fetched is kept with its reason, so a replay skips it too.
-An entry that cannot be read (cut short, of another shape) counts as absent. Nothing expires (evals need stable
-pages); the folder can be deleted at any time.
+An entry that cannot be read (cut short, of another shape, a fetched page whose final URL is not a web address)
+counts as absent. Nothing expires (evals need stable pages); the folder can be deleted at any time.
 
     searches/<sha256 of provider, query, params, count>.json  provider, query, params, count, date, results
     pages/<sha256 of the url>.json  url, final url, date, status, content type, body or reason
@@ -18,8 +18,10 @@ from dataclasses import asdict, fields
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from haisenberg.web.fetch import Page, today
-from haisenberg.web.search import SearchResult
+from haisenberg.web.search import SearchResult, is_web_url
 
 
 class WebCache:
@@ -39,7 +41,7 @@ class WebCache:
 
     def page(self, url: str) -> Page | None:
         """The stored fetch of this URL (fetched or not); None if none can be read."""
-        return _read(self._page_path(url), lambda data: _typed(Page, data))
+        return _read(self._page_path(url), _page)
 
     def put_page(self, page: Page) -> None:
         _write(self._page_path(page.url), asdict(page))
@@ -62,6 +64,20 @@ def _typed(cls: type, data: dict) -> Any:
     if not all(isinstance(getattr(obj, f.name), {"str": str, "int": int}[f.type]) for f in fields(cls)):
         raise TypeError(f"a stored {cls.__name__} of another shape")
     return obj
+
+
+def _page(data: dict) -> Page:
+    """A stored Page; a fetched one (no reason) needs a final URL that reads as a web address with a host, else
+    TypeError (its passages could not be made)."""
+    page = _typed(Page, data)
+    if page.ok:
+        try:
+            readable = is_web_url(page.final_url) and bool(httpx.URL(page.final_url).host)
+        except httpx.InvalidURL:
+            readable = False
+        if not readable:
+            raise TypeError("a stored page whose final URL is not a web address")
+    return page
 
 
 def _read(path: Path, build: Callable[[Any], Any]) -> Any:

@@ -2,8 +2,10 @@
 
 An HTML page goes through the literature store's walker (haisenberg.l2.text), keeping only its first `article` or
 `main` element when it has one that holds ROOT_SHARE of the page's text; a plain-text page is cut the same way without
-headings. The choice is the store's weak-hit rule (tools.term_share against retrieval.min_term_share, on a passage's
-title, headings and text as the store reads a hit's label and text), best share first.
+headings. Every passage's text, title and headings get web.replace (`replacements`) as it is made, so that no reader
+sees a page's control markup. The choice is the store's weak-hit rule (tools.term_share against
+retrieval.min_term_share, on a passage's title, headings and text as the store reads a hit's label and text), best
+share first.
 """
 
 from __future__ import annotations
@@ -39,21 +41,24 @@ class WebPassageRecord(PassageRecord):
         return f"{where} ({self.citation.source}: {self.collection}, {self.citation.version})"
 
 
-def page_passages(page: Page, title: str, limit: int) -> list[WebPassageRecord]:
+def page_passages(page: Page, title: str, limit: int,
+                  replacements: dict[str, str] | None = None) -> list[WebPassageRecord]:
     """The passages of a fetched page in page order, cut at `limit` characters as the literature store's are;
-    `title` is the page's title (the search result's), its host if empty."""
+    `title` is the page's title (the search result's), its host if empty. Each of `replacements` (text -> its
+    replacement, web.replace) is made in every passage's text, title and headings."""
     if page.content_type == "text/plain":
         parts = [Block((), " ".join(p.split())) for p in re.split(r"\n\s*\n", page.body) if p.strip()]
     else:
         parts = _html_blocks(page.body)
     url = page.final_url
     host = httpx.URL(url).host
+    clean = _replacer(replacements or {})
     return [
         WebPassageRecord(
-            title=title or host,
-            heading=heading,
+            title=clean(title or host),
+            heading=clean(heading),
             path=url,
-            text=text,
+            text=clean(text),
             score=0.0,
             domains=[],
             collection=host,
@@ -61,6 +66,14 @@ def page_passages(page: Page, title: str, limit: int) -> list[WebPassageRecord]:
         )
         for n, (heading, text) in enumerate(chunks(parts, limit), 1)
     ]
+
+
+def _replacer(replacements: dict[str, str]):
+    """A function that makes every replacement in a text, in one pass (a replacement is never replaced again)."""
+    if not replacements:
+        return lambda text: text
+    found = re.compile("|".join(re.escape(old) for old in sorted(replacements, key=len, reverse=True)))
+    return lambda text: found.sub(lambda m: replacements[m.group()], text)
 
 
 def _html_blocks(html: str) -> list[Block]:

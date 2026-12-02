@@ -75,7 +75,7 @@ class WebEvidence:
         for r in results:
             firsts.setdefault(r.url, r)  # a URL given twice counts once, at its first rank
         found = [p for result, page in await self._pages(list(firsts.values()), out)
-                 for p in page_passages(page, result.title, self.web.passage_chars)]
+                 for p in page_passages(page, result.title, self.web.passage_chars, self.web.replace)]
         out.passages = choose(query, found, self.min_share, k or self.web.passages)
         return out
 
