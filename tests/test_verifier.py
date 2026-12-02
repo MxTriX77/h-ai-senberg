@@ -1895,6 +1895,8 @@ def test_hours_and_labelled_lines_still_checked(draft, expected):
     "3x + 10x - 10 = 16", "13x - 10 = 16", "2x + 5 = 12", "y = 3x + 2 = 8", "3x + 10x = 26", "2 × 3x = 12",
     "5x - 3 = 2x + 9", "2x + 4 = 8x", "2x^2 + 3x - 5 = 0", "(2 + 3)x = 15", "2^x (2 + 1/2) = 40", "x (2 + 3) = 10",
     "2x = 10", "x + 5 = 12", "3a + 2b = 7", "y = 3x + 2", "n = 4",
+    "2x(3 + 1) = 16", "2x (3 + 1) = 16", "3y(2 - 1) = 3",  # a letter glued to the digit before a bracket
+    "3x + 10x = 26\n13x = 26",  # the result ends at its line: "26", not "26\n13" with a unit "x" after it
 ])
 def test_algebra_left_alone(draft):
     for latex in (False, True):
@@ -1909,10 +1911,18 @@ def test_algebra_left_alone(draft):
     ("3 × 150 = 350", "3 × 150 = 450"),
     ("T = 25 °C + 273.15 = 289.15 K", "T = 25 °C + 273.15 = 298.15 K"),  # a bare number beside a spaced unit
     ("12V - 5V = 6 V", "12V - 5V = 7 V"),  # a one-letter unit without its space, in every term and after the result
+    ("2 x (3 + 1) = 9", "2 x (3 + 1) = 8"),  # x with a space before it: a times sign, as before
+    ("2 × (3 + 1) = 9", "2 × (3 + 1) = 8"),
 ])
 def test_units_still_fixed_beside_the_algebra_guard(draft, expected):
     for latex in (False, True):
         assert fix_arithmetic(draft, 0.005, latex=latex)[0] == expected
+
+
+def test_a_result_ends_at_its_line():  # was taken for a step of a chain ("16\n2 × 3"), so never checked
+    assert fix_arithmetic("2 + 14 = 15\n2 × 3 = 6", 0.005)[0] == "2 + 14 = 16\n2 × 3 = 6"
+    fixed, fixes, checked = fix_arithmetic("n = 1 000 × 2 = 2 000 × 3 = 6 000", 0.005)  # grouped on one line: as before
+    assert fixed == "n = 1 000 × 2 = 2 000 × 3 = 6 000" and fixes == [] and checked == 1
 
 
 @pytest.mark.parametrize("draft, expected", [

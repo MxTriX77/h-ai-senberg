@@ -148,9 +148,20 @@ def test_list_markers_are_not_signs(text, value):
     ("ethanol ~78 °C, dimethyl ether −24 °C", set()),  # no operator between them: not a computation
     ("5 / 0 and 2 × n", set()),
     ("0,5 × 3", {1.5}),
+    ("3x + 10x - 10 = 16, so 2x + 5 = 12", set()),  # algebra, read as the arithmetic check reads it
+    ("2x(3 + 1) = 16", set()),
+    ("12V - 5V = 7V", {7}),  # a one-letter unit in every term and after the result
+    ("2 x (3 + 1) = 8", {8}),
 ])
 def test_computations(text, values):
     assert {round(v, 6) for v in computations(text, decimal_comma="0,5" in text)} == values
+
+
+def test_a_result_ends_at_its_line():  # the digits that start the next line are not part of the stated result
+    assert [a.plain for a in find_arithmetic("2 + 14 = 16\n2 × 3 = 6")] == [16, 6]  # was taken for a chain step
+    assert [a.plain for a in find_arithmetic("2 + 14 = 16\n10:30 next step")] == [16]  # was taken for a clock time
+    assert [a.plain for a in find_arithmetic("x = 1 000 × 2 = 2 000 × 3 = 6 000")] == [6000]  # grouped: as before
+    assert [a.plain for a in find_arithmetic("x = 1\xa0000 × 2 = 2\xa0000 × 3 = 6\xa0000")] == [6000]
 
 
 def test_chain_checks_its_last_step():  # "0.01448 mol × …" is a step of the chain, like "= 0.0600 L × 2.00 mol/L"
@@ -218,6 +229,7 @@ def test_whole_left_sides_read(text, expression, value):
     "3. Simplify: 3x + 10x - 10 = 16 → 13x = 26 → **x = 2**",  # recorded: "fixed" to 3
     r"$2^x \left(2 + \frac{1}{2}\right) = 40$",  # recorded: "fixed" to 2
     "2^x (2 + 1/2) = 40", "x (2 + 3) = 10", "2y (3 + 1) = 8",  # a letter as a factor right before the bracket
+    "2x(3 + 1) = 16", "2x (3 + 1) = 16", "3y(2 - 1) = 3",  # glued to the digit: an unknown, not a times sign
     "3x + 10x - 10 = 16", "13x - 10 = 16", "2x + 5 = 12", "y = 3x + 2 = 8",  # a bare term beside the letter
     "3x + 10x = 26", "2 × 3x = 12", "2x^2 + 3x = 14", "(2 + 3)x = 15",  # the result carries no unit
     "2x + 4 = 6x",  # a unit after the result, but not in every term
@@ -234,6 +246,9 @@ def test_algebra_not_found(text):
     ("5 m + 3 m = 9 m", "5 m + 3 m", 8),  # units with a space: as before
     ("T = 25 °C + 273.15 = 298.15 K", "25 °C + 273.15", 298.15),
     ("This gives a (2 + 3) × 4 = 20 cm frame", "(2 + 3) * 4", 20),  # an article before the bracket, not a factor
+    ("2 x (3 + 1) = 8", "2*(3 + 1)", 8),  # x with a space before it, or between digits: a times sign, as before
+    ("2x3 = 6", "2*3", 6),
+    ("2 × (3 + 1) = 8", "2 * (3 + 1)", 8),
 ])
 def test_letters_that_are_not_unknowns_still_read(text, expression, value):
     (a,) = find_arithmetic(text)

@@ -43,7 +43,8 @@ _BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
 def normalize(expression: str, decimal_comma: bool = False) -> str:
     """Typographic and LaTeX arithmetic as Python syntax (units are not handled here). Digits grouped in
     threes with spaces (20 000, 2\\,450) are one number. A comma between digits is a decimal comma, except
-    before exactly three digits (1,900) unless `decimal_comma`."""
+    before exactly three digits (1,900) unless `decimal_comma`. An `x` between numbers is a times sign, except one
+    written right after a digit and before a bracket (`2x(3 + 1)`, `2x (3 + 1)`: an unknown)."""
     s = expression.strip().replace("{,}", ",")  # LaTeX decimal comma: 1{,}20
     s = re.sub(r"\\(?:left|right)\b", "", s)
     for _ in range(3):  # nested \frac and \sqrt
@@ -57,7 +58,8 @@ def normalize(expression: str, decimal_comma: bool = False) -> str:
     s = re.sub(r"√\s*(\d+(?:[.,]\d+)?)", r"sqrt(\1)", s)
     s = s.translate(str.maketrans({"×": "*", "·": "*", "⋅": "*", "∙": "*", "÷": "/", "−": "-", "–": "-", "{": "(",
                                    "}": ")", "[": "(", "]": ")"}))
-    s = re.sub(r"(?<=[\d)])\s*[xX]\s*(?=[\d(])", "*", s)
+    s = re.sub(r"(?<=[\d)])(\s*)[xX]\s*(?=([\d(]))",  # 2 x 3, 2x3, 2 x (3 + 1): times; 2x(3 + 1): an unknown
+               lambda m: m[0] if not m[1] and m[2] == "(" and m.string[m.start() - 1].isdigit() else "*", s)
     if not re.search(r"\b(?:min|max)\s*\(", s):  # there a comma separates arguments
         if not decimal_comma:
             s = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", s)  # every group: 1,234,567
@@ -155,8 +157,8 @@ def _mixed_units(expression: str) -> bool:
 
 _GLUED = re.compile(r"[\d)]([A-Za-z])(?![A-Za-z])")  # 3x, 13x, (2 + 3)x, 12V: one Latin letter right after a number
 _LONE = re.compile(r"[\d)]\s?([A-Za-z])(?![A-Za-z])")  # ... or after one space (5 m)
-_RESULT_UNIT = re.compile(  # a stated result with a unit right after it on its line: = 13x, = 7V, = 3.5 W
-    r"[-−]?[\d.,]*\d(?:[A-Za-zА-Яа-яЁёµμΩ°]|[ \t\xa0][A-Za-zµμΩ](?![A-Za-zА-Яа-яЁё]))")
+_RESULT_NUMBER = re.compile(r"[-−]?(?:[\d.,]|[^\S\r\n])*\d")  # a stated result (1 000 too), never across a line break
+_RESULT_UNIT = re.compile(r"[A-Za-zА-Яа-яЁёµμΩ°]|[ \t\xa0][A-Za-zµμΩ](?![A-Za-zА-Яа-яЁё])")  # = 13x, = 7V, = 3.5 W
 _UNKNOWN_BEFORE = re.compile(  # a letter as an operand before a bracket: 2^x (2 + 1/2), x (…), 2y (…); not 5 g (…)
     r"(?:^|[-+*/(]\s*|\d)[A-Za-z]\s*$")
 
@@ -179,6 +181,12 @@ def _sums(expression: str) -> list[list[str]]:
         if not ch.isspace():
             last = ch
     return done + levels
+
+
+def _has_unit(text: str, at: int) -> bool:
+    """The stated result that starts at `at` has a unit right after it (_RESULT_UNIT)."""
+    number = _RESULT_NUMBER.match(text, at)
+    return bool(number and _RESULT_UNIT.match(text, number.end()))
 
 
 def _algebra(expression: str, result_has_unit: bool) -> bool:
@@ -289,12 +297,12 @@ def find_arithmetic(text: str, decimal_comma: bool = False, strict: bool = True,
         at = lead.end()
         if not re.match(r"[-−]?\d", text[at : at + 2]):
             continue
-        number_end = re.match(r"[-−]?[\d.,\s]*\d", text[at:]).end()
+        number_end = _RESULT_NUMBER.match(text, at).end() - at  # "= 16\n13x = 26": 16, not "16\n13"
         if re.match(r"[:：]\d|\{,\}\d", text[at + number_end :]) or _DATE.match(text, at):  # "= 01:00", "= 9 июня",
             continue  # "= 377{,}1" (LaTeX decimal comma: not read as one number here)
         if _NEXT_OP.match(text, at + number_end) and not _SCI_AFTER.match(text, at + number_end):
             continue  # "= 2 × 3", "= 0.0500 L × 1.50": the right side is an expression, not a result
-        if _algebra(expression, bool(_RESULT_UNIT.match(text, at))):
+        if _algebra(expression, _has_unit(text, at)):
             continue  # "3x + 10x - 10 = 16": x is an unknown, not a unit
         as_percent = bool(_AS_PERCENT.search(expression))
         core = _AS_PERCENT.sub("", expression) if as_percent else expression
@@ -308,13 +316,18 @@ def find_arithmetic(text: str, decimal_comma: bool = False, strict: bool = True,
 
 
 _ANY_EXPR = re.compile(rf"(?<![\w.,]){_OPERAND}(?:{_OP}{_OPERAND})+")
+_RESULT_SIGN = re.compile(r"[ \t]*[=≈][ \t]*")
 
 
 def computations(text: str, decimal_comma: bool = False) -> list[float]:
     """The value of every arithmetic expression written in the text, with or without a result after it
-    (`96 °C − (−18 °C)` gives 114), under both readings of its % signs; what cannot be computed is skipped."""
-    values = []
-    for m in _ANY_EXPR.finditer(normalize(text, decimal_comma)):
+    (`96 °C − (−18 °C)` gives 114), under both readings of its % signs; what cannot be computed is skipped, and
+    so is algebra, read as find_arithmetic reads it (`3x + 10x - 10`, see _algebra)."""
+    values, s = [], normalize(text, decimal_comma)
+    for m in _ANY_EXPR.finditer(s):
+        sign = _RESULT_SIGN.match(s, m.end())
+        if _algebra(m.group(), bool(sign) and _has_unit(s, sign.end())):
+            continue  # "3x + 10x - 10 = 16": x is an unknown, not a unit
         for percent_is_fraction in (True, False):
             try:
                 values.append(evaluate(_python(m.group(), percent_is_fraction)))
