@@ -22,7 +22,8 @@ class WebResult:
     misses: int = 0  # searches and pages the cache did not hold in replay mode
 
     def to_dict(self) -> dict:
-        return {"passages": [p.to_dict() for p in self.passages], "notes": self.notes, "misses": self.misses}
+        passages = [{"label": p.label(), **p.to_dict()} for p in self.passages]
+        return {"passages": passages, "notes": self.notes, "misses": self.misses}
 
 
 class WebEvidence:

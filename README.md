@@ -214,6 +214,24 @@ The pass embeds 1.69M passages (~450M tokens): weeks on the CPU, about 10 h on t
 
 Licences: Wikipedia, Wikibooks and Stack Exchange CC BY-SA; LibreTexts mostly CC BY-NC-SA (local, non-commercial use); ChEBI CC BY 4.0; the bge embedding models MIT.
 
+## Web evidence
+
+A plug-in for questions the offline stores do not cover: it searches the web through a configured provider, fetches the best result pages, cuts their readable text into passages the way the literature store does (only the page's `article` or `main` element when it has one; headings kept; menus, scripts, tables and forms left out), keeps the passages that show enough of the query's words (`retrieval.min_term_share`), and marks each one as a web source with its URL and fetch date. **Nothing in answers uses it yet**: the chat, its tools and the checks never call it. For now it runs only from the command line:
+
+```bash
+uv run haisenberg-web search "boiling point of ethanol"          # each passage with its page, URL and fetch date, then the notes
+uv run haisenberg-web search "boiling point of ethanol" --json   # the same as JSON (-k N: at most N passages)
+WEB_MODE=replay uv run haisenberg-web search "boiling point of ethanol"   # from the cache only
+```
+
+The provider is a self-hosted [SearXNG](https://docs.searxng.org/) instance at `SEARXNG_URL` (default `http://127.0.0.1:8888`), asked through its JSON API. The app does not install or start it: it has to be running, and its `settings.yml` has to list `json` under `search.formats` (else it answers 403). The `web` section of `config/config.yaml` holds the rest: results asked, pages fetched and passages returned per search, the passage size, a page fetch's time and size limits, the user agent. Another provider is another adapter in `haisenberg.web.search` and a block under `web.providers`.
+
+A page is fetched only over `http` or `https` from a public address (never a local or private one, also after a redirect), within `web.timeout_s` and `web.max_bytes`, and only as HTML or plain text. A page that cannot be fetched is skipped and named in the notes, and the next result is fetched in its place.
+
+Every search and every fetched page (or why it could not be fetched) is kept with its date in `data/web_cache/` (or `$DATA_DIR/web_cache`; git-ignored with the rest of `data/`). With `WEB_MODE=live` (default) the cache is read first and filled from the network; with `WEB_MODE=replay` nothing leaves the machine, and a search or page that is not cached gives nothing and is counted as a miss. Nothing expires; delete the folder to fetch again.
+
+What leaves the machine (live mode, when the command runs): the query goes to the SearXNG instance, which passes it on to the search engines it is set up with, and the result pages are fetched from their sites, which see this machine's address. Requests carry the configured user agent (`web.user_agent`), no cookies and no referrer.
+
 ## Evals
 
 `evals/questions.yaml` holds about 100 chemistry and physics questions with known answers (a number with a tolerance, a formula, or accepted words), written for this project. The known answers come from CODATA 2022 (public domain), PubChem (no restrictions) and facts stated in the Wikipedia articles of the store (CC BY-SA 4.0; facts only, no text copied). A test checks every CODATA and PubChem answer against the store. The file's `answer_target` is appended to every question and asks the answer to end with the line `A1: <your final answer, with its unit if it has one>`. A fact question is scored on that line only, with the rules of the reasoning parts below (a formula in any order of its atoms); without the line it is wrong. The looser score of earlier runs, a match anywhere in the answer, is kept as `loose_correct`.
