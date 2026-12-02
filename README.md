@@ -99,6 +99,10 @@ API_KEY=your-key
 MODEL_ID=model-name
 ```
 
+### Routing
+
+With `routing.enabled` one short model call comes before the reasoner: the router sorts the last user message by the kind of request (`chat`, `factual`, `analytic`, `audit`), whether a correct answer depends on facts from outside the conversation, whether the offline sources are likely to hold them (its prompt lists the knowledge tools the store has, with their descriptions and the store's domains, read at run time) and whether it needs exact calculation. Its prompt and request fields are config values (`routing`); a failed call or a reply that is not a route gives `routing.fallback`, which is today's behaviour. It is off by default and for now only records: the route is a line of the Reasoning block (`> route: factual; facts: yes; sources: no; calculation: no`) and the `route` of an eval item log, and with the router on every request to the reasoner and the checks is the same as with it off. `routing.apply`, for layers that follow the route, changes nothing yet.
+
 ### Other machines and models
 
 Nothing in the code is tied to this laptop or model. On another machine (for example a cloud GPU box), set environment variables instead of editing files:
@@ -277,6 +281,8 @@ uv run python -m evals.run --items data/evals/general/dev --category coding,math
 
 | layer | switch | needs |
 |---|---|---|
+| `router` (off) | `routing.enabled` | |
+| `route_apply` (off) | `routing.apply` | `router` |
 | `system_prompt` | `reasoning_policy.use_system_prompt` (off: `bare_system_prompt`) | |
 | `tool_prompt` | `reasoning_policy.use_tool_prompt` | a tool |
 | `tool.search_knowledge`, `tool.lookup_<kind>`, `tool.calculate` | not in `reasoning_policy.tools_off` | the store |
@@ -302,6 +308,14 @@ uv run python -m evals.run --items data/evals/general/dev --category coding,math
 `--minus LAYER[,LAYER]` runs the configured suite without those layers (mode `config-minus-review`), `--plus` with layers that are off by default, and `--mode bare --plus LAYER[,LAYER]` runs every layer off except those (mode `bare-plus-arithmetic`); a group name (`tool`, `checker`) stands for all its layers. A layer cannot be on without what it needs: the run stops and names what to switch as well, so the arm's name lists everything that differs from its base. It also stops, before its folder exists, when a tool it should offer is missing or when a check of the verifier is on without an open knowledge store (the verifier runs only with the store). With every layer off, the agent sends exactly the bare request; a test compares the two.
 
 Run every arm of a comparison against the same llama-server (the thinking cap is the server's), with the same `EVAL_SEED`, and more than once per item: arms send different prompts, so a seed makes a run repeatable, not two arms alike.
+
+### Scoring the router
+
+```bash
+uv run python -m evals.route --run-id route-v1-a --items data/evals/general/dev --half a
+```
+
+makes only the router call (see [Routing](#routing)) for each selected general item, with the configured `routing` section whether `routing.enabled` is on or not; `--category`, `--request-type`, `--lang`, `--ids` and `--limit` select as for `evals.run`, and items of another schema are refused. The run folder holds the runner's manifest and one record per item (the route with its fallback reason, the seconds of the call, its prompt and completion tokens). It resumes under the same `--run-id` and refuses a changed config, so each version of the router prompt gets its own run id. `--half a|b` keeps a fixed half of the selected items, chosen by a hash of the id: tune the prompt on one half, check it on the other. It then prints, from the records and the items' labels: the fallbacks with their reasons, the seconds (median, 90th percentile) and tokens per call, the agreement on `request_type` with its confusion table, `sources` against the science categories and against `offline_base` (`yes`, `likely`, `partial`: true), the science items routed to `sources: false`, `facts` against `offline_base` (`n/a`: false), the share routed to `calculation` per category, and every disagreement.
 
 ### Authored items
 
@@ -358,7 +372,7 @@ Each run writes `${DATA_DIR:-data}/evals/<run-id>/` in the data folder (default 
 
 The manifest also records what ran: `arm` (base `config` or `bare`, the layers switched on and off), `layers` (every layer on or off; a layer counts as on only with what it needs), `tools` (the tools offered), `thinking` (the budget settings and the server cap the config assumes), `bare` (the system line and `max_tokens` of the bare call, `--mode bare` alone; null for a `bare-plus-…` arm, which runs through the agent with its layers on) and `evals` (the eval settings).
 
-Every item log also has `stages`: one record per model call (`reasoner`, `answer_retry`, `judge`, `research_judge`, `review`, `ledger`, `ledger_repair`, `writer`, `independent`, `bare`), per tool call (`tool`: called by the model, `research`: the verifier's re-search) and per code check (`arithmetic`, `carry_forward`, `checkers`, `claims`), each with its start, its seconds and, for a model call, the seconds to the first chunk, the tokens of the backend's `usage`, the characters received, the finish reason and the call's own request fields. The token counts need `usage` in the stream: `evals.request` in the config (shipped: `stream_options: {include_usage: true}`) is merged into every model call of an eval run, in every arm alike. A log of a general item also has its category, request type, language, probes and `offline_base` (and its `family`, when it has one); `budget_s` and `within_budget` (`evals.budgets_s`: chat 15 s, factual 120 s, audit 600 s; a type without a budget is timed, not judged); `science_calls` (the model's own calls of a tool listed in `evals.science_tools`), `science_research` (the verifier's re-searches with one: they check claims and are no drift) and `drift_auto` (true when an item outside `evals.science_categories`, shipped `science` and `procedure`, has a science call; null for an item of those categories); and `check`, its code check on the final answer and on the draft.
+Every item log also has `route` (the router's route with its fallback reason; null with the router off, in the bare arm or for a question refused as too long) and `stages`: one record per model call (`router`, `reasoner`, `answer_retry`, `judge`, `research_judge`, `review`, `ledger`, `ledger_repair`, `writer`, `independent`, `bare`), per tool call (`tool`: called by the model, `research`: the verifier's re-search) and per code check (`arithmetic`, `carry_forward`, `checkers`, `claims`), each with its start, its seconds and, for a model call, the seconds to the first chunk, the tokens of the backend's `usage`, the characters received, the finish reason and the call's own request fields. The token counts need `usage` in the stream: `evals.request` in the config (shipped: `stream_options: {include_usage: true}`) is merged into every model call of an eval run, in every arm alike. A log of a general item also has its category, request type, language, probes and `offline_base` (and its `family`, when it has one); `budget_s` and `within_budget` (`evals.budgets_s`: chat 15 s, factual 120 s, audit 600 s; a type without a budget is timed, not judged); `science_calls` (the model's own calls of a tool listed in `evals.science_tools`), `science_research` (the verifier's re-searches with one: they check claims and are no drift) and `drift_auto` (true when an item outside `evals.science_categories`, shipped `science` and `procedure`, has a science call; null for an item of those categories); and `check`, its code check on the final answer and on the draft.
 
 Run again with the same `--run-id` to resume: items with a log are skipped, and with `--retry-errors` the failed ones run again. A run is resumed only when nothing that defines it changed: mode, config, commit, dirty flag and uncommitted changes, model file sha256, every store's path, size and mtime, and sampling; each eval file it uses must be in the manifest with the same sha256 (fewer files are fine). Anything else is refused with the names of the fields that differ: use a new `--run-id`. A reviewed run keeps its review metrics.
 

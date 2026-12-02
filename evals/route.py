@@ -79,7 +79,8 @@ async def score(router: Router, items: list[dict[str, Any]], folder: Path) -> No
 
 
 def shown(route: dict[str, Any]) -> str:
-    flags = ", ".join(f"{f} {'yes' if route[f] else 'no'}" for f in FLAGS)
+    """A route in a few words, for a progress line and a disagreement."""
+    flags =", ".join(f"{f} {'yes' if route[f] else 'no'}" for f in FLAGS)
     return f"{route['request_type']}, {flags}" + (f" (fallback: {route['fallback']})" if route["fallback"] else "")
 
 
