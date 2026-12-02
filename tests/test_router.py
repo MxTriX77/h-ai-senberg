@@ -2,16 +2,24 @@
 is shown, the call and its fallback; then the loop with the router on and off (agent-loop "Route for in-process
 callers") and the wire."""
 
+import httpx
 import pytest
+from fastapi.testclient import TestClient
 
-from conftest import content
+from conftest import FakeUpstream, content, finish, reasoning, tool_call
+from haisenberg.agent import Agent
 from haisenberg.config import CONFIG_ENV, PROFILE_ENV, ConfigError, ToolText, load_config
+from haisenberg.l1.store import L1Store
 from haisenberg.router import REQUEST_TYPES, Route, Router, read_route, sources
+from haisenberg.server import create_app
 from haisenberg.stages import recording
 from haisenberg.tools import Knowledge
+from test_agent import base_tokens, limit_output
 from test_config import VARS, base, write, write_profile
+from test_server import BUDGET, chat, events
 
 FACTUAL = '{"request_type": "factual", "facts": true, "sources": false, "calculation": false}'
+LINE = "\n\n> route: factual; facts: yes; sources: no; calculation: no\n"
 
 
 @pytest.fixture
@@ -238,3 +246,141 @@ async def test_a_call_that_does_not_fit_gives_the_fallback(cfg, fake):
     cfg.routing.request = {**cfg.routing.request, "max_tokens": cfg.context_tokens - 10}
     route = await router(cfg, fake).route([{"role": "user", "content": "hi"}])
     assert route.fallback == "too long for the context" and not fake.requests
+
+
+# --- the loop ----------------------------------------------------------------------------------------
+
+TASK = ("Judge each claim (true / false / unverified):\nC1. Ethanol is a liquid at room temperature.\n"
+        "C2. Ethanol is blue.\nC3. 2 × 3 = 7.")
+REPLIES = [  # a lookup round, an empty answer and its retry, the judge; every later call gets fake.chunks
+    [tool_call("search_knowledge", '{"query": "ethanol"}', call_id="c1"), finish("tool_calls")],
+    [reasoning("the whole answer is in the thinking"), finish("stop")],
+    [content("Ethanol is a volatile, flammable, colorless liquid [S1]. It is blue [S1]. And 2 × 3 = 7 is false.")],
+    [content("C1: supports S1\nC2: contradicts S1 | Ethanol is colorless.\nC3: no_claim")],
+]
+
+
+@pytest.fixture
+def full(cfg, built_store):
+    """The suite with every kind of call after the reasoner: the claim checks, the review and the ledger."""
+    cfg.verifier.consistency_check = cfg.evidence.enabled = True
+    return Knowledge(L1Store(built_store), cfg)
+
+
+async def answer(cfg, fake, knowledge, history, first=()):
+    """(the items, the raw request bodies, the model stages) of one answer; `first`: replies before REPLIES."""
+    fake.requests.clear()
+    fake.scripts, fake.chunks = [*first, *REPLIES], [content("OK")]
+    with recording() as log:
+        items = [i async for i in Agent(cfg, fake.client(cfg.model_backend), knowledge).run(history)]
+    return items, [r.content for r in fake.requests], [s["stage"] for s in log if s["kind"] == "model"]
+
+
+def trace(items):
+    return "".join(i.get("reasoning_content", "") for i in items)
+
+
+@pytest.mark.anyio
+async def test_router_off_adds_nothing(cfg, fake, full):
+    items, bodies, stages = await answer(cfg, fake, full, [{"role": "user", "content": TASK}])
+    assert {"reasoner", "answer_retry", "judge", "review", "ledger"} <= set(stages) and "router" not in stages
+    assert not any("route" in i for i in items) and "> route:" not in trace(items)
+
+
+@pytest.mark.anyio
+async def test_nothing_acts_on_the_route(cfg, fake, full):
+    history = [{"role": "user", "content": TASK}]
+    off_items, off_bodies, off_stages = await answer(cfg, fake, full, history)
+    cfg.routing.enabled = True
+    on = await answer(cfg, fake, full, history, [[content(FACTUAL)]])
+    cfg.routing.apply = True
+    applied = await answer(cfg, fake, full, history, [[content(FACTUAL)]])
+    route = {"route": {"request_type": "factual", "facts": True, "sources": False, "calculation": False,
+                       "fallback": None}}
+    line = {"reasoning_content": LINE}
+    for items, bodies, stages in (on, applied):
+        assert bodies[1:] == off_bodies  # the reasoner's, the retry's, the checks' and the ledger's, byte for byte
+        assert stages == ["router", *off_stages]
+        assert [i for i in items if i not in (route, line)] == off_items  # and nothing else in the answer moved
+        draft = next(n for n, i in enumerate(items) if "draft" in i)
+        assert items.index(route) + 1 == items.index(line) < draft
+        assert items[items.index(line) + 1]["reasoning_content"].startswith("\n\n> thinking budget:")
+        assert items[0] == off_items[0]  # the first item is still the reasoner's
+
+
+@pytest.mark.anyio
+async def test_a_fallback_route_says_why(cfg, fake, full):
+    cfg.routing.enabled = True
+    items, *_ = await answer(cfg, fake, full, [{"role": "user", "content": TASK}], [[content("Audit.")]])
+    assert {"route": {**cfg.routing.fallback.model_dump(), "fallback": "no JSON object"}} in items
+    assert "\n\n> route: analytic; facts: yes; sources: yes; calculation: yes (fallback: no JSON object)\n" in trace(items)
+
+
+@pytest.mark.anyio
+async def test_a_failed_router_call_changes_nothing(cfg, fake, full):
+    history = [{"role": "user", "content": TASK}]
+    off_items, off_bodies, _ = await answer(cfg, fake, full, history)
+    cfg.routing.enabled = True
+    items, bodies, stages = await answer(cfg, fake, full, history, ["unavailable"])  # 503 with wait_s 0: failed
+    assert stages[0] == "router" and bodies[1:] == off_bodies
+    route = next(i["route"] for i in items if "route" in i)
+    assert route["fallback"].startswith("failed: ") and route["request_type"] == "analytic"
+    assert [i for i in items if "route" not in i and not i.get("reasoning_content", "").startswith(
+        "\n\n> route:")] == off_items
+
+
+@pytest.mark.anyio
+async def test_no_route_for_a_question_too_long(cfg, fake, built_store):
+    limit_output(cfg)
+    k = Knowledge(L1Store(built_store), cfg)
+    cfg.llama_server.ctx_size = 1000 + base_tokens(cfg, k) + 100
+    cfg.routing.enabled = True
+    fake.scripts = [[content(FACTUAL)]]
+    items = [i async for i in Agent(cfg, fake.client(cfg.model_backend), k).run([{"role": "user", "content": "x" * 5000}])]
+    assert "too long for the model's context" in "".join(i.get("content", "") for i in items)
+    assert not any("route" in i for i in items) and "> route:" not in trace(items)
+    head = cfg.routing.prompt.split("{sources}")[0]
+    assert all(b["messages"][0]["content"].startswith(head) for b in fake.bodies)  # the router's only: no reasoner
+
+
+# --- the wire ----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def routed(cfg, fake):
+    cfg.routing.enabled = True
+    with TestClient(create_app(cfg, fake.client(cfg.model_backend))) as c:
+        yield c
+
+
+def test_route_not_on_the_wire(routed, fake):
+    fake.scripts = [[content(FACTUAL)], [reasoning("a"), content("b")]]
+    ev = events(chat(routed).text)
+    assert [e["choices"][0]["delta"] for e in ev[-5:-2]] == [
+        {"reasoning_content": LINE}, {"reasoning_content": BUDGET}, {"content": "b"}]
+    assert not any("route" in e["choices"][0]["delta"] for e in ev[:-1])
+    fake.scripts = [[content(FACTUAL)], [reasoning("a"), content("b")]]
+    r = routed.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+    message = r.json()["choices"][0]["message"]
+    assert set(message) == {"role", "content", "reasoning_content"} and LINE in message["reasoning_content"]
+
+
+class FirstReasonerFails(FakeUpstream):
+    """Answers the router call, then a 4xx to every later call."""
+
+    async def handler(self, request):
+        if not self.requests:
+            return await super().handler(request)
+        self.requests.append(request)
+        return httpx.Response(400, json={"error": {"message": "context too long"}})
+
+
+def test_the_first_item_is_still_the_reasoners(cfg):
+    cfg.routing.enabled = True
+    fake = FirstReasonerFails()
+    fake.scripts = [[content(FACTUAL)]]
+    with TestClient(create_app(cfg, fake.client(cfg.model_backend))) as c:
+        r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 400 and r.json()["error"]["message"] == "context too long"
+    assert len(fake.requests) == 2 and fake.bodies[0]["messages"][0]["content"].startswith(
+        cfg.routing.prompt.split("{sources}")[0])

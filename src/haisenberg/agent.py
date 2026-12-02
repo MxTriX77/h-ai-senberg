@@ -7,7 +7,8 @@ so any backend with tool support works. As a safety net, tool calls a chat templ
 configured patterns (`reasoning_policy.tool_call_markup`), and an empty or tool-call-only answer is asked for again once
 (written calculations are run first); an answer cut off where a call was removed gives way to the most complete one.
 With `evidence.enabled`, a message that lists items to judge then goes through the evidence ledger (evidence.py).
-Every part the loop adds to a plain model call has a config switch (the system prompt, the tool prompt, each tool,
+With `routing.enabled`, the router call (router.py) comes first, and its route follows the tool rounds as a
+`{"route": ...}` item for in-process callers and a line of the reasoning; nothing acts on it yet. Every part the loop adds to a plain model call has a config switch (the system prompt, the tool prompt, each tool,
 the thinking budget, the checks, the removal of [S#] markers): with all of them off, the request is the
 conversation with the model's sampling, and the answer is the reply.
 """
@@ -23,6 +24,7 @@ from typing import Any
 from .config import Config, ThinkingBudgetConfig, ToolCallMarkup
 from .evidence import _LOOKALIKE, Evidence, Settled, listed_items
 from .llm import LLMClient, estimate_tokens
+from .router import Router
 from .tools import CALC_TOOLS, CALCULATE, Knowledge, Sources
 from .verifier import Verification, Verifier, calculator_results, read_numbers, strip_cites
 
@@ -136,6 +138,7 @@ class Agent:
         self.markup = _Markup(self.policy.tool_call_markup) if self.policy.text_tool_calls else None
         self.evidence = Evidence(cfg, llm, checks=self.verifier is not None) if cfg.evidence.enabled else None
         self.min_items = cfg.evidence.min_items  # named items that make the whole list (listed_items)
+        self.router = Router(cfg, llm, knowledge) if cfg.routing.enabled else None  # recorded, not applied
 
     def _calculations(self, written: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The calculate calls among calls written as text that cannot run as a round: run anyway (plain code)."""
@@ -174,6 +177,7 @@ class Agent:
         return history
 
     async def run(self, history: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+        route = await self.router.route(history) if self.router else None  # never fails: a failed call falls back
         tools = self.knowledge.tools
         system = self.policy.system_prompt if self.policy.use_system_prompt else self.policy.bare_system_prompt
         if tools and self.policy.use_tool_prompt:
@@ -253,6 +257,9 @@ class Agent:
                 yield {"reasoning_content": shown}
             if final:
                 break
+        if route is not None:  # after the rounds too: the first item stays the reasoner's (its reasoning or failure)
+            yield {"route": route.item()}  # for in-process callers (evals); the server forwards only text fields
+            yield {"reasoning_content": route.line()}
         if scaled:  # after the rounds, so the first reasoning delta is still the model's own
             yield {"reasoning_content": f"\n\n> thinking budget: {thinking[tb.field]} tokens{shrunk}\n"}
         text = reply.content.strip()
