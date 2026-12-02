@@ -998,6 +998,8 @@ def main(argv: list[str] | None = None) -> int:
             return await run_eval(runner, chosen, folder, mode, args.retry_errors, cfg.evals)
         finally:
             await llm.aclose()
+            if knowledge is not None:
+                await knowledge.aclose()  # the web plug-in's client, if any
 
     summary = asyncio.run(go())
     print()

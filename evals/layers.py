@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from haisenberg.checkers import CHECKERS
 from haisenberg.config import Config
-from haisenberg.tools import CALCULATE, COMPUTE, SEARCH, Knowledge
+from haisenberg.tools import CALCULATE, COMPUTE, SEARCH, SEARCH_WEB, Knowledge
 
 CONFIG, BARE = "config", "bare"  # the two bases of an arm: the suite as configured, the model alone
 
@@ -97,9 +97,10 @@ def _checker(name: str) -> tuple[Callable[[Config], bool], Callable[[Config, boo
 
 
 def registry(cfg: Config) -> list[Layer]:
-    """Every layer, in the order the suite applies them. The tool layers follow the config's `tools` entries and
-    the checker layers the registered checkers."""
-    tools = [f"tool.{name}" for name in cfg.tools]
+    """Every layer, in the order the suite applies them. The tool layers follow the config's `tools` entries (the
+    web search is the layer `web`) and the checker layers the registered checkers."""
+    store = [name for name in cfg.tools if name != SEARCH_WEB]  # the tools the store and the calculator give
+    tools = [f"tool.{name}" for name in store]
     knowledge = tuple(t for t in tools if t not in (f"tool.{CALCULATE}", f"tool.{COMPUTE}"))
     rp, v, ev = "reasoning_policy", "verifier", "evidence"
     layers = [
@@ -113,7 +114,9 @@ def registry(cfg: Config) -> list[Layer]:
               *_flag(rp, "use_tool_prompt"), needs=(tuple(tools),)),
         *(Layer(f"tool.{name}", "the compute tool and its prompt" if name == COMPUTE else f"the {name} tool",
                 f"{rp}.compute_tool" if name == COMPUTE else f"{rp}.tools_off, {rp}.max_search_depth",
-                *_tool(name)) for name in cfg.tools),
+                *_tool(name)) for name in store),
+        Layer("web", "the search_web tool on the web route (facts the offline sources lack)", "web.enabled",
+              *_flag("web", "enabled"), needs=(("route_apply",),)),
         Layer("thinking_budget", "a thinking budget per call, scaled by the question",
               f"{rp}.thinking_budget.enabled", *_thinking()),
         Layer("keep_conversation", "the context budget keeps the conversation (reserve by tools, measured head, safe"

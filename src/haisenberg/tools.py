@@ -13,7 +13,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import calc, compute
 from .config import Config, ConfigError
@@ -26,13 +26,18 @@ from .launcher import LauncherError, Supervisor, embedding_view
 from .llm import EmbeddingClient, UpstreamError
 from .stages import TOOL, stage
 
+if TYPE_CHECKING:  # the web package reads term_share from this module: it is imported where it is built (open)
+    from .web import WebEvidence
+
 log = logging.getLogger(__name__)
 
 SEARCH = "search_knowledge"
 CALCULATE = "calculate"  # built-in arithmetic tool, offered next to the knowledge tools
 COMPUTE = "compute"  # built-in procedures tool (dates, lists, schedules), offered right after the calculator
 CALC_TOOLS = (CALCULATE, COMPUTE)  # their rounds are calculator rounds (reasoning_policy.max_calc_rounds)
+SEARCH_WEB = "search_web"  # the web plug-in's search (web.enabled), offered on the web route only (Route.keeps)
 TEXT = "text"  # the kind searched by SEARCH
+WEB = "web"  # the kind of a web passage among an answer's sources
 ARG_CHARS = 300  # most characters of a call's arguments kept in its stage record
 _CITE = re.compile(r"\[S(\d+)\]")
 
@@ -43,7 +48,8 @@ class Source:
     kind: str
     record: Record
     passage: str  # exactly what the model was shown
-    literature: bool = False  # a literature passage (Layer 2), not a reference record
+    literature: bool = False  # a literature passage (Layer 2), not a reference record; a web passage too
+    web: bool = False  # a web passage (haisenberg.web): evidence of the lowest rank, never the ground of a rewrite
 
 
 class Sources:
@@ -59,7 +65,8 @@ class Sources:
         key = (record.citation.url, record.citation.locator.get("passage"))
         if key in self._by_key:
             return self._by_key[key], False
-        src = Source(f"S{len(self.items) + 1}", kind, record, passage, isinstance(record, PassageRecord))
+        src = Source(f"S{len(self.items) + 1}", kind, record, passage, isinstance(record, PassageRecord),
+                     getattr(record, "web", False) is True)  # WebPassageRecord's mark
         self._by_key[key] = src
         self.items.append(src)
         return src, True
@@ -88,11 +95,13 @@ class Knowledge:
     (enabled by the knowledge setting), searches also return up to retrieval.literature_k of its passages, ranked
     by BM25, or with a dense literature store too, by BM25 and embeddings fused (HybridSearch). With a dense
     encyclopedia store, the encyclopedia records of a query with a non-Latin word are ranked by BM25 and embeddings
-    fused (DenseEncyclopedia). A tool named in reasoning_policy.tools_off is not offered to the model; `available`
-    says whether the store offers knowledge at all, whatever is offered."""
+    fused (DenseEncyclopedia). With the web plug-in (web.enabled), `search_web` is among the tools as one that can be
+    offered: the route decides (Route.keeps), and it runs only through `run_web`. A tool named in
+    reasoning_policy.tools_off is not offered to the model; `available` says whether the store offers knowledge at
+    all, whatever is offered."""
 
     def __init__(self, store: L1Store | None, cfg: Config, literature: L2Store | HybridSearch | None = None,
-                 dense_encyclopedia: DenseEncyclopedia | None = None):
+                 dense_encyclopedia: DenseEncyclopedia | None = None, web: WebEvidence | None = None):
         self.store = store
         self.literature = literature
         self.encyclopedia = dense_encyclopedia or store
@@ -116,6 +125,11 @@ class Knowledge:
             if name not in off:
                 self._kind_of[name] = kind
                 self.tools.append(_tool(name, self.domains if kind == TEXT else None, cfg, literature=labelled))
+        rounds = cfg.reasoning_policy.max_search_depth > 0
+        self.web = web if web is not None and cfg.web.enabled and rounds and SEARCH_WEB not in off else None
+        self.web_chars = cfg.web.passage_chars
+        if self.web is not None:  # after the store's tools, before the calculator's
+            self.tools.append(_tool(SEARCH_WEB, None, cfg))
         built_in = self.available and CALCULATE in cfg.tools  # built in, next to the knowledge the store offers
         self.calculator = built_in and CALCULATE not in off
         if self.calculator:
@@ -152,7 +166,17 @@ class Knowledge:
         dense = None
         if (path := r.enabled("encyclopedia_dense")) is not None and store is not None:
             dense = _dense_encyclopedia(cfg, store, path)
-        return cls(store, cfg, literature, dense)
+        web = None
+        if cfg.web.enabled:
+            from .web import WebEvidence  # here: the web package imports this module
+
+            web = WebEvidence(cfg)
+        return cls(store, cfg, literature, dense, web)
+
+    async def aclose(self) -> None:
+        """Close the web plug-in's HTTP client, if any."""
+        if self.web is not None:
+            await self.web.aclose()
 
     def run(self, name: str, arguments: str, sources: Sources, k: int | None = None,
             internal: bool = False) -> tuple[str, list[str], list[str]]:
@@ -165,6 +189,48 @@ class Knowledge:
             if record is not None:
                 record["results"] = len(ids)
             return result, lines, ids
+
+    async def run_web(self, arguments: str, sources: Sources) -> tuple[str, list[str], list[str]]:
+        """Run one search_web call through the web plug-in, as `run` runs a store search: (result text for the
+        model, one line per result and one per note of the search for the reasoning, the passages' source ids). A
+        search that finds nothing or fails says so to the model; it never raises for the network. An open stage
+        log gets one `tool` record with the number of results and of cache misses (replay mode)."""
+        with stage("tool", TOOL, tool=SEARCH_WEB, arguments=arguments[:ARG_CHARS]) as record:
+            result, lines, ids, misses = await self._run_web(arguments, sources)
+            if record is not None:
+                record["results"], record["misses"] = len(ids), misses
+            return result, lines, ids
+
+    async def _run_web(self, arguments: str, sources: Sources) -> tuple[str, list[str], list[str], int]:
+        if self.web is None:
+            why = f"unknown tool {SEARCH_WEB!r}; available: {', '.join(self._kind_of) or 'none'}"
+            return f"Error: {why}", [f"error: {why}"], [], 0
+        why = ""  # the store tools' wording (_call)
+        try:
+            args = json.loads(arguments or "{}")
+        except json.JSONDecodeError:
+            why = "arguments are not valid JSON"
+        else:
+            if not isinstance(args, dict):
+                why = "arguments must be a JSON object"
+            elif not isinstance(query := args.get("query"), str) or not query.strip():
+                why = "'query' must be a non-empty string"
+        if why:
+            return f"Error: {why}", [f"error: {why}"], [], 0
+        try:
+            found = await self.web.search(query)
+        except OSError as e:  # the cache on disk; the network never raises here
+            return f"Nothing found for {query!r}.", [f"lookup failed: {e}", "nothing found"], [], 0
+        if not found.passages:
+            return f"Nothing found for {query!r}.", [*found.notes, "nothing found"], [], found.misses
+        blocks, lines, ids = [], [], []
+        for record in found.passages:  # the label carries the mark: (web: host, fetch date)
+            src, new = sources.add(WEB, record, record.passage(query, self.web_chars))
+            blocks.append(f"[{src.id}] {record.label()}\n{src.passage}" if new
+                          else f"[{src.id}] {record.label()} (shown above)")
+            lines.append(f"[{src.id}] {record.label()}" + ("" if new else " (shown above)"))
+            ids.append(src.id)
+        return "\n\n".join(blocks), lines + found.notes, ids, found.misses
 
     def _run(self, name: str, arguments: str, sources: Sources, k: int | None,
              internal: bool) -> tuple[str, list[str], list[str]]:

@@ -10,7 +10,9 @@ With `evidence.enabled`, a message that lists items to judge then goes through t
 With `routing.enabled`, the router call (router.py) comes first, and its route follows the tool rounds as a
 `{"route": ...}` item for in-process callers and a line of the reasoning. With `routing.apply` too, the route decides
 the reasoner's prompt (the parts it meets), its tools and, for chat, its request, and the checks: a chat route gets
-none, the claim checks need `sources`, the evidence ledger an audit.
+none, the claim checks need `sources`, the evidence ledger an audit. With `web.enabled`, the web route
+(Route.may_search_web) is offered the web search: its claims are judged against the web passages they cite, and it
+runs no ledger.
 Every part the loop adds to a plain model call has a config switch (the system prompt, the tool prompt, each tool,
 the thinking budget, the checks, the removal of [S#] markers): with all of them off, the request is the
 conversation with the model's sampling, and the answer is the reply.
@@ -29,7 +31,7 @@ from .config import Config, PromptPart, ThinkingBudgetConfig, ToolCallMarkup
 from .evidence import _LOOKALIKE, Evidence, Settled, listed_items
 from .llm import LLMClient, UpstreamError, estimate_tokens, safe_prefix, safe_tokens
 from .router import Route, Router
-from .tools import CALC_TOOLS, CALCULATE, COMPUTE, Knowledge, Sources
+from .tools import CALC_TOOLS, CALCULATE, COMPUTE, SEARCH_WEB, Knowledge, Sources
 from .verifier import Verification, Verifier, calculator_results, read_numbers, strip_cites
 
 log = logging.getLogger(__name__)
@@ -71,8 +73,15 @@ def _joined(base: str, separator: str, more: str) -> str:
 
 
 def _cut_of(prompt: str, parts: list[PromptPart]) -> bool:
-    """The parts, joined as they are sent, say the prompt's words in its order (white space apart)."""
-    return "".join(p.text for p in parts).split() == prompt.split()
+    """The parts, joined as they are sent, say the prompt's words in its order (white space apart); the parts tagged
+    `web` are additions, not cuts, and are left out."""
+    return "".join(p.text for p in parts if p.when != "web").split() == prompt.split()
+
+
+def _web_parts(parts: list[PromptPart]) -> str:
+    """The parts tagged `web`, joined as they are sent: what follows a prompt of one's own when the web search is
+    offered."""
+    return "".join(p.text for p in parts if p.when == "web")
 
 
 @dataclass
@@ -167,18 +176,27 @@ class Agent:
     def _system(self, route: Route | None, tools: list[dict[str, Any]]) -> str:
         """The system message: the system prompt, after a blank line the tool prompt when tools are offered, on the
         next line the compute prompt when the compute tool is. With a route, the parts it meets stand in place of a
-        prompt that is not one's own (a tool part only with a tool it instructs); a part not sent leaves no
-        separator behind."""
+        prompt that is not one's own (a tool part only with a tool it instructs; `web` and `no_web` by whether the
+        web search is offered); a prompt of one's own is sent whole, with the `web` parts after it when the web
+        search is offered. A part not sent leaves no separator behind."""
         p = self.policy
         names = {t["function"]["name"] for t in tools}
+        web = SEARCH_WEB in names
         system = p.system_prompt if p.use_system_prompt else p.bare_system_prompt
         tool_text = p.tool_prompt if tools and p.use_tool_prompt else ""
-        if route is not None and p.use_system_prompt and "system_prompt" not in self.own:
-            system = "".join(part.text for part in self.routing.system_parts if route.meets(part.when))
-        if route is not None and tool_text and "tool_prompt" not in self.own:
-            has = {"sources": bool(names - set(CALC_TOOLS)), "calculation": CALCULATE in names}  # what a part instructs
-            tool_text = "".join(part.text for part in self.routing.tool_parts
-                                if route.meets(part.when) and has.get(part.when, True))
+        if route is not None and p.use_system_prompt:
+            if "system_prompt" not in self.own:
+                system = "".join(part.text for part in self.routing.system_parts if route.meets(part.when, web))
+            elif web and (more := _web_parts(self.routing.system_parts)):
+                system = _joined(system, "\n", more)
+        if route is not None and tool_text:
+            if "tool_prompt" not in self.own:
+                has = {"sources": bool(names - {*CALC_TOOLS, SEARCH_WEB}),  # what a part instructs
+                       "calculation": CALCULATE in names}
+                tool_text = "".join(part.text for part in self.routing.tool_parts
+                                    if route.meets(part.when, web) and has.get(part.when, True))
+            elif web and (more := _web_parts(self.routing.tool_parts)):
+                tool_text = _joined(tool_text, "\n", more)
         if tool_text:
             system = _joined(system, "\n\n", tool_text)
         if COMPUTE in names:
@@ -191,14 +209,19 @@ class Agent:
         run = self.policy.run_written_calculations and any(t["function"]["name"] == CALCULATE for t in tools)
         return [c for c in written if c["function"]["name"] == CALCULATE] if run else []
 
-    def _run_tool(self, messages: list[dict[str, Any]], call: dict[str, Any], sources: Sources,
-                  budget: int, tools: list[dict[str, Any]]) -> tuple[str, bool]:
+    async def _run_tool(self, messages: list[dict[str, Any]], call: dict[str, Any], sources: Sources,
+                        budget: int, tools: list[dict[str, Any]]) -> tuple[str, bool]:
         """Run one tool call and append its result, shortened to fit the prompt budget of the call that reads it:
         (the result lines for the reasoning, whether the result fitted). A configured tool that is not among the
-        answer's tools (the route does not keep it) is not run: it gets the error of an unknown tool."""
+        answer's tools (the route does not keep it) is not run: it gets the error of an unknown tool. The web search
+        is awaited, and runs only when it is among the answer's tools; elsewhere Knowledge.run answers it as an
+        unknown tool, as with the web off."""
         fn = call["function"]
         offered = [t["function"]["name"] for t in tools]
-        if fn["name"] not in offered and any(t["function"]["name"] == fn["name"] for t in self.knowledge.tools):
+        if fn["name"] == SEARCH_WEB and SEARCH_WEB in offered:
+            result, lines, _ = await self.knowledge.run_web(fn["arguments"], sources)
+        elif fn["name"] not in offered and fn["name"] != SEARCH_WEB and any(
+                t["function"]["name"] == fn["name"] for t in self.knowledge.tools):
             why = f"unknown tool {fn['name']!r}; available: {', '.join(offered) or 'none'}"  # Knowledge's wording
             result, lines = f"Error: {why}", [f"error: {why}"]
         else:
@@ -264,7 +287,10 @@ class Agent:
     async def run(self, history: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
         route = await self.router.route(history) if self.router else None  # never fails: a failed call falls back
         routed = route if self.routing else None  # the route applies (routing.apply)
-        tools = routed.keeps(self.knowledge.tools) if routed else self.knowledge.tools  # the tools of this answer
+        # The tools of this answer; the web search only on an applying web route (Route.keeps), never without a route.
+        tools = (routed.keeps(self.knowledge.tools) if routed
+                 else [t for t in self.knowledge.tools if t["function"]["name"] != SEARCH_WEB])
+        web = any(t["function"]["name"] == SEARCH_WEB for t in tools)  # the web route with web.enabled
         system = self._system(routed, tools)
         tb = self.policy.thinking_budget  # one budget for every reasoner round; the retry and the checks get none
         thinking: dict[str, Any] = {}
@@ -351,7 +377,7 @@ class Agent:
             for c in calls:
                 fn = c["function"]
                 yield {"reasoning_content": f"\n\n> {fn['name']}({_show_args(fn['arguments'])})\n"}
-                shown, fits = self._run_tool(messages, c, sources, budget, tools)
+                shown, fits = await self._run_tool(messages, c, sources, budget, tools)
                 room_left = room_left and fits  # a shortened result: no further tool rounds after this one
                 yield {"reasoning_content": shown}
             if final:
@@ -403,7 +429,7 @@ class Agent:
                 for c in calc:
                     fn = c["function"]
                     yield {"reasoning_content": f"\n\n> {fn['name']}({_show_args(fn['arguments'])})\n"}
-                    shown, _ = self._run_tool(ask, c, sources, self.context - self.max_tokens, tools)
+                    shown, _ = await self._run_tool(ask, c, sources, self.context - self.max_tokens, tools)
                     yield {"reasoning_content": shown}
             name, text, cut, reply = tried[-1]
             if not text:
@@ -421,7 +447,7 @@ class Agent:
         question = _question(history)
         trail = ask if ask_again else messages  # the retry's copy holds its own tool results too
         if self.verifier and draft and not chat:  # a chat route is not checked: the draft is the answer
-            check = self.verifier.verify(question, draft, sources, _calculated(trail), routed)
+            check = self.verifier.verify(question, draft, sources, _calculated(trail), routed, web)
             try:
                 async for item in check:
                     if isinstance(item, Verification):
@@ -430,7 +456,9 @@ class Agent:
                         yield item
             finally:
                 await check.aclose()
-        if self.evidence and draft and not chat and (items := self.evidence.triggered(question, routed)):
+        # No ledger on the web route: its rules may turn a verdict on evidence from a web passage, and a web source
+        # never rewrites an answer.
+        if self.evidence and draft and not chat and not web and (items := self.evidence.triggered(question, routed)):
             run = self.evidence.run(turns, items, answer, _tool_results(trail), routed)
             try:
                 async for item in run:

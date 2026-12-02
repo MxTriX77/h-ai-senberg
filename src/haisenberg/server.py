@@ -30,13 +30,18 @@ KEEPALIVE = ": keep-alive\n\n"  # SSE comment: keeps proxies and the WebUI (3 s 
 
 def create_app(cfg: Config, llm: LLMClient | None = None, knowledge: Knowledge | None = None) -> FastAPI:
     llm = llm or LLMClient(cfg.model_backend)
-    agent = Agent(cfg, llm, knowledge or Knowledge.open(cfg))
+    knowledge = knowledge or Knowledge.open(cfg)
+    agent = Agent(cfg, llm, knowledge)
     model_id = cfg.model_backend.model_id
+    if cfg.web.enabled and cfg.web.mode == "live":  # once at start: queries can leave the machine
+        log.info("web evidence on (web.mode live): answers on the web route send their search queries to the provider"
+                 " %r and fetch the result pages from their sites", cfg.web.provider)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         yield
         await llm.aclose()
+        await knowledge.aclose()
 
     app = FastAPI(title="h-ai-senberg", lifespan=lifespan)
 

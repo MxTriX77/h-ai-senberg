@@ -1312,11 +1312,12 @@ class Verifier:
         self.chars_per_token = cfg.model_backend.chars_per_token
 
     async def verify(self, question: str, draft: str, sources: Sources, calculated: Sequence[float] = (),
-                     route: Route | None = None) -> AsyncIterator[dict | Verification]:
+                     route: Route | None = None, web: bool = False) -> AsyncIterator[dict | Verification]:
         """Yield reasoning deltas while checking, then the Verification. `calculated`: the numbers the answer's
         calculator calls returned (results of the answer, like the ones its written arithmetic states). `route`: the
         answer's applying route, None without one; a route that does not check claims (Route.checks_claims) skips
-        the domain checkers and the claim stage."""
+        the domain checkers and the claim stage. `web`: the web search was offered (the web route): the claim stage
+        runs on the sources the answer's searches returned, without a re-search (see _check_claims)."""
         subjects = route is None or route.checks_claims()  # the checks that belong to the store's subjects run
         arithmetic, checked, lines, carried = [], 0, [], []
         task = question if self.cfg.keep_quotes else ""
@@ -1363,8 +1364,8 @@ class Verifier:
         calls: list[dict[str, Any]] = []  # the judge calls, for the report
         computations: list[dict[str, Any]] = []  # the numbers of each computation and where they come from
         answer, fixes = draft, []
-        if (self.cfg.record_check or self.cfg.claim_judge) and subjects:  # else no claim stage: the draft goes on
-            checking = self._check_claims(question, draft, sources, claims, calls, list(calculated), computations)
+        if (self.cfg.record_check or self.cfg.claim_judge) and (subjects or web):  # else the draft goes on
+            checking = self._check_claims(question, draft, sources, claims, calls, list(calculated), computations, web)
             try:
                 async for line in checking:
                     yield line
@@ -1381,7 +1382,8 @@ class Verifier:
                         yield item
             finally:
                 await review.aclose()
-        shown = {s.id: {"label": s.record.label(), "kind": s.kind, "literature": s.literature, "passage": s.passage}
+        shown = {s.id: {"label": s.record.label(), "kind": s.kind, "literature": s.literature, "passage": s.passage,
+                        **({"web": True} if s.web else {})}
                  for s in sources.items}  # the model's lookups and the re-searches, exactly as shown
         yield Verification(answer, claims, consistency=fixes, arithmetic=arithmetic, checks=checks, sources=shown,
                            judge_calls=calls, statuses=self.cfg.support_quotes, computations=computations)
@@ -1404,12 +1406,13 @@ class Verifier:
 
     async def _check_claims(self, question: str, draft: str, sources: Sources, claims: list[Claim],
                             calls: list[dict[str, Any]], calculated: list[float],
-                            computations: list[dict[str, Any]]):
+                            computations: list[dict[str, Any]], web: bool = False):
         """The claim stage: split the draft into `claims` (filled in place), check them against the records in
         code (verifier.record_check), judge the rest and re-search what is not supported (verifier.claim_judge).
         Sets every claim's outcome and adds every judge call to `calls`. `calculated`: the numbers the answer's
         calculator calls returned; `computations` gets, per claim filed as a computation, its numbers and where
-        each comes from (origins). Yields reasoning lines."""
+        each comes from (origins). `web` (the web route): a claim meets only the passages it cites and is never
+        re-searched, so what they do not settle is unverified. Yields reasoning lines."""
         derived = self.cfg.skip_derived_claims
         pending = []
         with stage("claims", CHECK):
@@ -1463,7 +1466,7 @@ class Verifier:
                            " (the claim judge is off)\n")
             pending = []
         own = list(sources.items)  # what the answer's own lookups returned: the re-searches below add theirs
-        every = self.cfg.judge_all_sources  # each claim meets those sources, cited or not (see _shown)
+        every = self.cfg.judge_all_sources and not web  # each claim meets those sources, cited or not (see _shown)
         met: dict[int, set[str]] = {}  # claim number -> the sources a judge call has shown it
         first = own if every else [s for s in own if any(s.id in c.cites for c in pending)]
         if pending and first:
@@ -1473,9 +1476,10 @@ class Verifier:
         research = [c for c in pending if not c.outcome]
         if self.cfg.research_values_first:  # a number with a unit first; draft order within each group
             research.sort(key=lambda c: not _quantities(plain(c.said)))
-        for c in research[self.cfg.max_research :]:
+        limit = 0 if web else self.cfg.max_research  # the web route makes no search of its own
+        for c in research[limit:]:
             c.outcome, c.note = UNVERIFIED, "not supported; no re-search left"
-        research = research[: self.cfg.max_research]
+        research = research[:limit]
 
         found_for: dict[int, list[str]] = {}
         for c in research:
@@ -1673,8 +1677,13 @@ class Verifier:
             if verdict == "contradicts" and correction and (self.cfg.judge_minimal_edits or c.read):
                 fixed, why = correction_of(c, correction, "\n".join(
                     f"{s.record.label()}\n{s.passage}" for s in passages if s.id in ids))
+            basis = [s for s in passages if s.id in ids] or passages  # what a correction or removal would rest on
             if verdict == "supports":
                 c.outcome, c.ids = SUPPORTED, ids
+            elif verdict == "contradicts" and basis and all(s.web for s in basis):  # web sources never rewrite
+                c.outcome, c.note = UNVERIFIED, (f"{c.note}, not applied: a web source differs"
+                                                 f" ({', '.join(s.id for s in basis)})"
+                                                 + (f": {correction}" if correction else ""))
             elif why:  # a rewrite, or a value no passage states: the claim stays as written
                 c.outcome, c.note = UNVERIFIED, f"{c.note}, correction not applied ({why}): {correction}"
             elif verdict == "contradicts" and not correction and (self.cfg.keep_uncorrected or c.read):

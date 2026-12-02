@@ -7,7 +7,8 @@ classification is the model's: the prompt and every text around it live in the c
 sources cover is read from the store and the tool texts. A failed call, one that does not fit the context or a reply
 that is not a route gives `routing.fallback` as a whole, with the reason. The loop records the route (agent.py) and,
 with `routing.apply`, gives the reasoner the prompt parts the route meets (`Route.meets`) and the tools it keeps
-(`Route.keeps`), and runs the checks the route needs (`Route.checks_claims`, `Route.may_start_ledger`).
+(`Route.keeps`; the web search only on the web route, `Route.may_search_web`, with web.enabled), and runs the checks
+the route needs (`Route.checks_claims`, `Route.may_start_ledger`).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import httpx
 from .config import Config, ConfigError
 from .evidence import text_of
 from .llm import LLMClient, UpstreamError, estimate_tokens
-from .tools import CALC_TOOLS, SEARCH, Knowledge
+from .tools import CALC_TOOLS, SEARCH, SEARCH_WEB, Knowledge
 from .verifier import complete
 
 log = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ log = logging.getLogger(__name__)
 REQUEST_TYPES = ("chat", "factual", "analytic", "audit")
 FLAGS = ("facts", "sources", "calculation")
 NEEDS = ("always", "calculation", "audit", "sources")  # the `when` of a part of a routed prompt
+WEB_NEEDS = ("web", "no_web")  # the `when` of a part sent with the web search tool, or without it
 STAGE = "router"  # the call's name in a stage log
 TOO_LONG = "too long for the context"
 FAILED = "failed:"  # starts the reason of a call that failed upstream
@@ -57,10 +59,13 @@ class Route:
         why = f" (fallback: {self.fallback})" if self.fallback is not None else ""
         return f"\n\n> route: {self.request_type}; {flags}{why}\n"
 
-    def meets(self, when: str) -> bool:
-        """Whether a prompt part tagged `when` (NEEDS) is for this route: `always` for every route, `calculation`
-        when it needs calculation, `audit` for an audit, `sources` when it needs the sources; a chat route meets
-        only `always`."""
+    def meets(self, when: str, web: bool = False) -> bool:
+        """Whether a prompt part tagged `when` (NEEDS, WEB_NEEDS) is for this route: `always` for every route,
+        `calculation` when it needs calculation, `audit` for an audit, `sources` when it needs the sources; a chat
+        route meets only `always` of those. `web` when the web search tool is offered in the answer (`web`), `no_web`
+        when it is not, on every route."""
+        if when in WEB_NEEDS:
+            return web == (when == "web")
         if self.request_type == "chat":
             return when == "always"
         return {"always": True, "calculation": self.calculation, "audit": self.request_type == "audit",
@@ -68,8 +73,19 @@ class Route:
 
     def keeps(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The tools of `tools` (the ones the configuration offers) this route is offered: the knowledge tools when
-        it needs the sources, calculate and compute when it needs calculation; none for chat."""
-        return [t for t in tools if self.meets("calculation" if t["function"]["name"] in CALC_TOOLS else "sources")]
+        it needs the sources, calculate and compute when it needs calculation, the web search on the web route
+        (may_search_web); none for chat."""
+        def kept(name: str) -> bool:
+            if name == SEARCH_WEB:
+                return self.may_search_web()
+            return self.meets("calculation" if name in CALC_TOOLS else "sources")
+
+        return [t for t in tools if kept(t["function"]["name"])]
+
+    def may_search_web(self) -> bool:
+        """Whether this is the web route, where the web search may be offered (with web.enabled): not chat, it needs
+        facts from outside the conversation, and the offline sources are unlikely to hold them."""
+        return self.request_type != "chat" and self.facts and not self.sources
 
     def checks_claims(self) -> bool:
         """Whether the checks that belong to the store's subjects run on the answer (the domain checkers and the

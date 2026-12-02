@@ -1,5 +1,5 @@
 """WebEvidence: one awaited search gives passages of web pages, through the configured provider, the page fetch and
-the cache. Nothing in the answer pipeline calls it yet."""
+the cache. Answers call it through haisenberg.tools.Knowledge.run_web, on the web route only."""
 
 from __future__ import annotations
 

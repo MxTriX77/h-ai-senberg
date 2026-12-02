@@ -192,16 +192,16 @@ class RouteConfig(_Section):
 class PromptPart(_Section):
     """A part of a routed prompt (haisenberg.router): its text is sent when the route meets its `when`."""
 
-    when: str  # one of haisenberg.router.NEEDS
+    when: str  # one of haisenberg.router.NEEDS or WEB_NEEDS
     text: str
 
     @field_validator("when")
     @classmethod
     def _known_need(cls, v: str) -> str:
-        from .router import NEEDS
+        from .router import NEEDS, WEB_NEEDS
 
-        if v not in NEEDS:
-            raise ValueError(f"{v!r} is not one of {list(NEEDS)}")
+        if v not in (*NEEDS, *WEB_NEEDS):
+            raise ValueError(f"{v!r} is not one of {[*NEEDS, *WEB_NEEDS]}")
         return v
 
     @field_validator("text")
@@ -510,9 +510,10 @@ class EvalsConfig(_Section):
 
 
 class WebConfig(_Section):
-    """The web evidence plug-in (haisenberg.web): a search provider, the page fetch's limits and the cache. Nothing in
-    the answer pipeline reads it yet."""
+    """The web evidence plug-in (haisenberg.web): whether answers may use it (on the web route only, see
+    haisenberg.router.Route.may_search_web), a search provider, the page fetch's limits and the cache."""
 
+    enabled: bool  # the search_web tool on the web route (layer `web`); needs tools.search_web
     providers: dict[str, dict[str, Any]]  # adapter name -> its settings, checked by the adapter (haisenberg.web.search)
     provider: str  # the adapter in use, one of providers (declared after them: its check reads them)
     mode: Literal["live", "replay"]  # replay: only what the cache holds, no request leaves the machine
@@ -584,6 +585,17 @@ class Config(_Section):
         """A tool switched off by name has texts under `tools` (a typo would leave the tool on)."""
         if unknown := [n for n in self.reasoning_policy.tools_off if n not in self.tools]:
             raise ValueError(f"reasoning_policy.tools_off: unknown tool {unknown}; known: {sorted(self.tools)}")
+        return self
+
+    @model_validator(mode="after")
+    def _web_tool_texts(self) -> Config:
+        """With web.enabled the search_web tool has its texts: a description and its query's."""
+        from .tools import SEARCH_WEB
+
+        text = self.tools.get(SEARCH_WEB)
+        if self.web.enabled and (text is None or "query" not in text.parameters):
+            raise ValueError(f"tools.{SEARCH_WEB}: web.enabled is on, so the tool needs its description and"
+                             " parameters.query")
         return self
 
     @model_validator(mode="after")
