@@ -105,8 +105,8 @@ def registry(cfg: Config) -> list[Layer]:
     layers = [
         Layer("router", "one call sorts the message before the reasoner; its route is recorded", "routing.enabled",
               *_flag("routing", "enabled")),
-        Layer("route_apply", "the prompt parts, the tools and a chat's request follow the route", "routing.apply",
-              *_flag("routing", "apply"), needs=(("router",),)),
+        Layer("route_apply", "the prompt parts, the tools, a chat's request and the checks follow the route",
+              "routing.apply", *_flag("routing", "apply"), needs=(("router",),)),
         Layer("system_prompt", "the suite's rules as the system message", f"{rp}.use_system_prompt",
               *_flag(rp, "use_system_prompt")),
         Layer("tool_prompt", "the tool and citation instructions", f"{rp}.use_tool_prompt",
