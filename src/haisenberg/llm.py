@@ -21,6 +21,7 @@ from .config import EmbeddingConfig, ModelBackendConfig
 RETRY_S = 2.0  # pause between attempts while the backend is unreachable or loading
 PER_MESSAGE = 8  # tokens a chat template adds per message (role markers), for the estimate below
 CASED = ("Ll",)  # the Unicode category of the letters safe_tokens counts at chars_per_token (lowercase)
+LENGTH = "length"  # the finish_reason of a reply the backend cut at its max_tokens (OpenAI)
 
 
 def estimate_tokens(messages: list[dict[str, Any]], chars_per_token: float, tools: list | None = None) -> int:
@@ -108,7 +109,9 @@ class LLMClient:
                           **fields: Any) -> AsyncIterator[dict[str, Any]]:
         """Yield parsed `chat.completion.chunk` dicts until `[DONE]`.
 
-        `fields` (e.g. tools, tool_choice, sampling) are merged into the body last and win.
+        `fields` (e.g. tools, tool_choice, sampling) are merged into the body last and win. A top-level field
+        whose value is None is not sent, whether it comes from `extra_body` or from `fields` (a model profile sets
+        a field to null to stop sending it; nested values are sent as they are).
         Raises UpstreamError before the first chunk if the call fails; a refused connection or a 503
         (model loading, server restarting) is retried until `wait_s` has passed. Closing the
         iteration early closes the upstream connection. `stage` names the call in an open stage log
@@ -127,6 +130,7 @@ class LLMClient:
             **cfg.extra_body,
             **fields,
         }
+        body = {k: v for k, v in body.items() if v is not None}  # null: a field the config stopped sending
         headers = {"Authorization": f"Bearer {cfg.api_key}"} if cfg.api_key else {}
         url = cfg.api_base.rstrip("/") + "/chat/completions"
         with stages.stage(stage, stages.MODEL) as record:

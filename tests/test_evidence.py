@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from conftest import CONNECT_ERROR, content, reasoning
+from conftest import CONNECT_ERROR, content, finish, reasoning
 from haisenberg.agent import DRAFT_MARK, Agent, _tool_results
 from haisenberg.evidence import (
     CONTRADICTED, ESTABLISHED, HYPOTHESIS, UNVERIFIED, Entry, Evidence, Settled, compare, key, listed_items,
@@ -383,6 +383,26 @@ async def test_fallbacks_keep_the_draft(cfg, fake, ledger_reply, writer_reply, w
     answer, trace, report, _ = await run(cfg, fake)
     assert answer == DRAFT and why in trace and report["ledger"]["fallback"].startswith(why)
     assert report["ledger"]["written"] is False and len(fake.requests) == 2 + bool(writer_reply)
+
+
+@pytest.mark.anyio
+async def test_a_writer_reply_cut_at_its_token_limit_keeps_the_draft(cfg, fake):
+    """A writer reply that ended at its max_tokens (finish_reason length) is part of an answer: it never replaces the
+    draft (a model that keeps thinking in a call meant to answer at once gets there first)."""
+    fake.scripts = [[content(DRAFT)], [content(V2)], [content("C1 is true. C2 is fal"), finish("length")]]
+    answer, trace, report, _ = await run(cfg, fake)
+    assert answer == DRAFT and len(fake.requests) == 3
+    assert "no answer written (reply cut at its token limit); the answer stays as drafted" in trace
+    assert report["ledger"]["fallback"] == "no answer written (reply cut at its token limit)"
+    assert report["ledger"]["written"] is False
+
+
+@pytest.mark.anyio
+async def test_a_ledger_reply_cut_at_its_token_limit_is_unreadable_as_before(cfg, fake):
+    fake.scripts = [[content(DRAFT)], [content(SETTLED[: len(SETTLED) // 2]), finish("length")]]
+    answer, trace, report, _ = await run(cfg, fake)
+    assert answer == DRAFT and len(fake.requests) == 2
+    assert "no readable ledger (reply cut at its token limit); the answer stays as drafted" in trace
 
 
 @pytest.mark.anyio

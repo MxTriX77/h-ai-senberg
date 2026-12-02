@@ -25,6 +25,8 @@ from haisenberg.calc import CalcError, computations, converted, evaluate, find_a
     ("0,0500 × 56,08", 2.804),
     ("\\frac{2.10}{2.609} \\times 100", 80.49),
     ("2 * pi", 2 * math.pi),
+    ("2\\pi \\times 3", 6 * math.pi),  # pi after a number is a factor
+    ("2 pi * 3", 6 * math.pi),
     ("10^{-3} \\cdot 5", 0.005),
 ])
 def test_evaluate(expression, value):
@@ -148,9 +150,22 @@ def test_list_markers_are_not_signs(text, value):
     ("ethanol ~78 °C, dimethyl ether −24 °C", set()),  # no operator between them: not a computation
     ("5 / 0 and 2 × n", set()),
     ("0,5 × 3", {1.5}),
+    ("3x + 10x - 10 = 16, so 2x + 5 = 12", set()),  # algebra, read as the arithmetic check reads it
+    ("2x(3 + 1) = 16", set()),
+    ("12V - 5V = 7V", {7}),  # a one-letter unit in every term and after the result
+    ("2 x (3 + 1) = 8", {8}),
+    ("5t + 3t = 16 m", set()),  # the result's unit is not the terms' letter
+    ("2 pi × 3", set()),  # pi is a factor, not a unit dropped (was 6)
 ])
 def test_computations(text, values):
     assert {round(v, 6) for v in computations(text, decimal_comma="0,5" in text)} == values
+
+
+def test_a_result_ends_at_its_line():  # the digits that start the next line are not part of the stated result
+    assert [a.plain for a in find_arithmetic("2 + 14 = 16\n2 × 3 = 6")] == [16, 6]  # was taken for a chain step
+    assert [a.plain for a in find_arithmetic("2 + 14 = 16\n10:30 next step")] == [16]  # was taken for a clock time
+    assert [a.plain for a in find_arithmetic("x = 1 000 × 2 = 2 000 × 3 = 6 000")] == [6000]  # grouped: as before
+    assert [a.plain for a in find_arithmetic("x = 1\xa0000 × 2 = 2\xa0000 × 3 = 6\xa0000")] == [6000]
 
 
 def test_chain_checks_its_last_step():  # "0.01448 mol × …" is a step of the chain, like "= 0.0600 L × 2.00 mol/L"
@@ -211,6 +226,59 @@ def test_cut_off_left_sides_skipped(text):
 def test_whole_left_sides_read(text, expression, value):
     (a,) = find_arithmetic(text)
     assert (a.expression, a.plain) == (expression, pytest.approx(value))
+
+
+# Algebra: a letter right after a number is an unknown, not a unit (base-suite-s7 math-dev-006 and -024 were "fixed").
+@pytest.mark.parametrize("text", [
+    "3. Simplify: 3x + 10x - 10 = 16 → 13x = 26 → **x = 2**",  # recorded: "fixed" to 3
+    r"$2^x \left(2 + \frac{1}{2}\right) = 40$",  # recorded: "fixed" to 2
+    "2^x (2 + 1/2) = 40", "x (2 + 3) = 10", "2y (3 + 1) = 8",  # a letter as a factor right before the bracket
+    "2x(3 + 1) = 16", "2x (3 + 1) = 16", "3y(2 - 1) = 3",  # glued to the digit: an unknown, not a times sign
+    "3x + 10x - 10 = 16", "13x - 10 = 16", "2x + 5 = 12", "y = 3x + 2 = 8",  # a bare term beside the letter
+    "3x + 10x = 26", "2 × 3x = 12", "2x^2 + 3x = 14", "(2 + 3)x = 15",  # the result carries no unit
+    "2x + 4 = 6x",  # a unit after the result, but not in every term
+    "2x = 10", "x + 5 = 12", "3a + 2b = 7", "y = 3x + 2", "n = 4",
+    "5t + 3t = 16 m, so t = 2 s", "3x + 10x = 26 i.e. x = 2",  # the result's unit is not the terms' letter
+    "3х + 2 = 11", "3х + 10х − 10 = 16",  # the Cyrillic х of Russian algebra
+    r"$C = 2\pi r = 2\pi \times 3 = 18.85$", "2 pi × 3 = 18.85",  # pi is a factor, not a unit (was "fixed" to 6)
+])
+def test_algebra_not_found(text):
+    assert found(text) == []
+
+
+@pytest.mark.parametrize("text, expression, value", [
+    ("3x + 10x = 13x", "3x + 10x", 13),  # like terms: the letter in every term and after the result
+    ("12V - 5V = 7V", "12V - 5V", 7),  # one-letter units written without a space
+    ("12V - 5V = 7 V", "12V - 5V", 7),
+    ("5 m + 3 m = 9 m", "5 m + 3 m", 8),  # units with a space: as before
+    ("T = 25 °C + 273.15 = 298.15 K", "25 °C + 273.15", 298.15),
+    ("This gives a (2 + 3) × 4 = 20 cm frame", "(2 + 3) * 4", 20),  # an article before the bracket, not a factor
+    ("2 x (3 + 1) = 8", "2*(3 + 1)", 8),  # x with a space before it, or between digits: a times sign, as before
+    ("2x3 = 6", "2*3", 6),
+    ("2 × (3 + 1) = 8", "2 * (3 + 1)", 8),
+    ("3х + 8х = 11х", "3х + 8х", 11),
+    ("12V × 2A = 24 W", "12V * 2A", 24),  # a product: its result's unit may be another one
+    ("4h / 8h × 100 = 60%", "4h / 8h * 100", 50),  # % is a unit of the result
+])
+def test_letters_that_are_not_unknowns_still_read(text, expression, value):
+    (a,) = find_arithmetic(text)
+    assert (a.expression, a.plain) == (expression, pytest.approx(value))
+
+
+# LaTeX (verifier.arithmetic_latex): delimiters are not math, a unit in \text{…} is a unit.
+@pytest.mark.parametrize("text, expression, value", [
+    (r"\(2 \times 3 = 6\)", "2 * 3", 6),
+    (r"\(\frac{12}{4} = 3\)", "((12)/(4))", 3),
+    (r"\( 3 \cdot 4 = 12 \)", "3 * 4", 12),
+    (r"\[ \left( 2 + 3 \right) \times 4 = 20 \]", "( 2 + 3 ) * 4", 20),
+    ("\\[\n72 \\text{ км/ч} \\times 0{,}5 \\text{ ч} = 36 \\text{ км}\n\\]", "72 км/ч * 0.5 ч", 36),
+    (r"\(R = \frac{9\,\text{V}}{0.02\,\text{A}} = 450\,\Omega\)", "((9 V)/(0.02 A))", 450),
+])
+def test_latex_read_with_the_switch(text, expression, value):
+    comma = "км" in text
+    (a,) = find_arithmetic(text, decimal_comma=comma, latex=True)
+    assert (a.expression, a.plain) == (expression, pytest.approx(value))
+    assert found(text, decimal_comma=comma) == []  # off: as before
 
 
 def test_cut_off_left_side_read_when_not_strict():

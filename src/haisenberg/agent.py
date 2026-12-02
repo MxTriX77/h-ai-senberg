@@ -5,7 +5,8 @@ verification) while it works, a `{"draft": ...}` and, after the answer as one `{
 `{"verification": report}` for in-process callers, then `{"finish_reason": ...}`. Only standard OpenAI chat fields are used (D-003),
 so any backend with tool support works. As a safety net, tool calls a chat template wrote as text are read with the
 configured patterns (`reasoning_policy.tool_call_markup`), and an empty or tool-call-only answer is asked for again once
-(written calculations are run first); an answer cut off where a call was removed gives way to the most complete one.
+(written calculations are run first); an answer cut off where a call was removed or at its token limit gives way to
+the most complete one.
 With `evidence.enabled`, a message that lists items to judge then goes through the evidence ledger (evidence.py).
 With `routing.enabled`, the router call (router.py) comes first, and its route follows the tool rounds as a
 `{"route": ...}` item for in-process callers and a line of the reasoning. With `routing.apply` too, the route decides
@@ -29,10 +30,10 @@ from typing import Any
 
 from .config import Config, PromptPart, ThinkingBudgetConfig, ToolCallMarkup
 from .evidence import _LOOKALIKE, Evidence, Settled, listed_items
-from .llm import PER_MESSAGE, LLMClient, UpstreamError, estimate_tokens, safe_prefix, safe_tokens
+from .llm import LENGTH, PER_MESSAGE, LLMClient, UpstreamError, estimate_tokens, safe_prefix, safe_tokens
 from .router import Route, Router
 from .tools import CALC_TOOLS, CALCULATE, COMPUTE, SEARCH_WEB, Knowledge, Sources
-from .verifier import Verification, Verifier, calculator_results, read_numbers, strip_cites
+from .verifier import CUT, Verification, Verifier, calculator_results, read_numbers, strip_cites
 
 log = logging.getLogger(__name__)
 
@@ -311,7 +312,7 @@ class Agent:
             thinking = {tb.field: think, "max_tokens": think + tb.answer_tokens}
         elif tb.field:  # no budget sent: the backend's own cap, and the room a full budget gets
             thinking = {"max_tokens": unscaled_room(tb, self.max_tokens)}
-        budget = self.context - thinking.get("max_tokens", self.max_tokens)  # prompt tokens a reasoner call may use
+        budget = self.context - (thinking.get("max_tokens") or self.max_tokens)  # prompt tokens a reasoner call may use
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}] if system.strip() else []
         head = list(messages)  # the system message, if any
         turns = self._fit_history(head, history, budget, tools)
@@ -418,7 +419,7 @@ class Agent:
                 ask.append({"role": "user", "content": self.policy.answer_retry_prompt})
                 # the retry has no budget: max_tokens as configured, if it fits
                 room = self.context - self._estimate(ask, tools)
-                if fields.get("max_tokens", self.max_tokens) > room:
+                if (fields.get("max_tokens") or self.max_tokens) > room:  # a null max_tokens is not sent
                     fields["max_tokens"] = room
                 retry = _Reply()
                 call = self._call(ask, fields, retry, "answer_retry")
@@ -444,11 +445,15 @@ class Agent:
             name, text, cut, reply = tried[-1]
             if not text:
                 yield {"reasoning_content": "\n\n> no answer on the retry\n"}
-            if cut or not text:  # never a fragment that ends where a call was removed: the most complete answer
+            # Never a fragment that ends where a call was removed or at its token limit: the most complete answer (the
+            # most listed items named, then a reply that ended over one cut at its limit, then one without a removed
+            # call at its end, then the longer).
+            if cut or not text or reply.finish == LENGTH:
                 items = listed_items(_question(history), self.min_items)
-                if ranked := [((_items_named(t[1], items), not t[2], len(t[1])), t) for t in tried if t[1]]:
-                    (named, complete, chars), (name, text, cut, reply) = max(ranked, key=lambda r: r[0])
-                    state = "complete" if complete else "ends at a removed tool call"
+                if ranked := [((_items_named(t[1], items), t[3].finish != LENGTH, not t[2], len(t[1])), t)
+                              for t in tried if t[1]]:
+                    (named, ended, complete, chars), (name, text, cut, reply) = max(ranked, key=lambda r: r[0])
+                    state = CUT if not ended else "complete" if complete else "ends at a removed tool call"
                     listed = f"{named} of {len(items)} listed items, " if items else ""
                     yield {"reasoning_content": f"\n\n> answer kept: {name} ({listed}{state}, {chars} characters)\n"}
         answer, draft = text or NO_ANSWER, text

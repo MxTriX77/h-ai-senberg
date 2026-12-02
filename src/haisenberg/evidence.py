@@ -5,10 +5,11 @@ what it asserts, the evidence for and against it (with where each piece comes fr
 dependencies and a status. Rules in code then settle each status from that record, whatever the model said
 (`settle`). When the rules change nothing and every listed item has an entry, the draft stays the answer;
 otherwise one writer call writes the answer from the settled ledger and the draft. Without a readable ledger,
-on an upstream error or an empty writer reply the draft stays, unchanged. With `evidence.independent`, each
-listed item is also judged in its own call (thinking on, without the draft or the ledger) and settled by the same
-rules; where the two settled statuses differ, the item is not settled: unverified (R-f). Nothing here names a
-subject or holds language data: prompts and trigger words live in config (`evidence`)."""
+on an upstream error, or a writer reply that is empty or cut at its token limit, the draft stays, unchanged. With
+`evidence.independent`, each listed item is also judged in its own call (thinking on, without the draft or the
+ledger) and settled by the same rules; where the two settled statuses differ, the item is not settled: unverified
+(R-f). Nothing here names a subject or holds language data: prompts and trigger words live in config
+(`evidence`)."""
 
 from __future__ import annotations
 
@@ -23,9 +24,9 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .config import Config
-from .llm import LLMClient, UpstreamError, estimate_tokens
+from .llm import LENGTH, LLMClient, UpstreamError, estimate_tokens
 from .stages import CHECK, stage
-from .verifier import _say, complete, fix_arithmetic, run_checkers
+from .verifier import CUT, _say, complete, fix_arithmetic, run_checkers
 
 if TYPE_CHECKING:  # router.py imports this module
     from .router import Route
@@ -188,7 +189,7 @@ def strong_word(text: str, words: list[str]) -> str | None:
 
 
 def wrong_computations(entries: list[Entry], rel_tol: float, prefixes: bool = True, strict: bool = True,
-                       max_change: float = 0.0, task: str = "") -> list[str]:
+                       max_change: float = 0.0, task: str = "", latex: bool = False) -> list[str]:
     """Drop every evidence item from a computation whose written arithmetic is all wrong, read as the draft's
     arithmetic check reads it (`162 + 240 + 36 + 12 = 350`): a slip neither establishes (R-g) nor contradicts
     (R-a) an item. An item that also writes a right computation (`the report's 3 × 150 = 350, but 3 × 150 = 450`)
@@ -199,7 +200,8 @@ def wrong_computations(entries: list[Entry], rel_tol: float, prefixes: bool = Tr
             kept = []
             for ev in getattr(e, side):
                 text = ev.get("evidence", "") if ev.get("from") == "computation" else ""
-                _, found, checked = fix_arithmetic(text, rel_tol, prefixes, task, strict, max_change) if text else ("", [], 0)
+                _, found, checked = (fix_arithmetic(text, rel_tol, prefixes, task, strict, max_change, latex=latex)
+                                     if text else ("", [], 0))
                 fixes = [f for f in found if "note" not in f]
                 if fixes and len(fixes) == checked:
                     f = fixes[0]
@@ -418,15 +420,17 @@ class Evidence:
 
     async def _ask(self, messages: list[dict[str, Any]], request: dict[str, Any],
                    stage_name: str) -> tuple[str | None, str]:
-        """(reply, problem): the reply text, or None and why there is none. `stage_name` names the call in an
-        open stage log."""
+        """(reply, problem): the reply text, or None and why there is none; a reply cut at its token limit comes
+        with CUT (a JSON reader reads it as before, a cut object being no object; the writer takes it as no
+        answer). `stage_name` names the call in an open stage log."""
         if not self._fits(messages, request):
             return None, TOO_LONG
         try:
-            return await complete(self.llm, messages, request, stage_name), ""
+            reply, finish = await complete(self.llm, messages, request, stage_name)
         except (UpstreamError, httpx.HTTPError) as e:
             log.error("evidence ledger call failed: %s", e)
             return None, f"failed: {e}"
+        return reply, CUT if finish == LENGTH else ""
 
     async def run(self, turns: list[dict[str, Any]], items: list[tuple[str, str]], draft: str,
                   tools: str, route: Route | None = None) -> AsyncIterator[dict | Settled]:
@@ -465,7 +469,7 @@ class Evidence:
                 yield _say(f"- still no entry for {', '.join(gone)} (not yet judged)\n")
         if (v := self.verifier).arithmetic_check and (dropped := wrong_computations(
                 entries, v.arithmetic_rel_tol, v.arithmetic_prefixes, v.arithmetic_strict_parse, v.arithmetic_max_change,
-                question if v.keep_quotes else "")):
+                question if v.keep_quotes else "", v.arithmetic_latex)):
             yield _say("".join(dropped))
         changed, ind, added = settle(entries, self.cfg.strong_words), None, []
         if self.cfg.independent:
@@ -492,7 +496,7 @@ class Evidence:
                     {"role": "user", "content": f"Request:\n{question}\n\nSettled ledger:\n"
                                                 f"{render(entries, skipped, gone)}\n\nDraft answer:\n{draft}"}]
         written, problem = await self._ask(messages, self.cfg.writer_request, "writer")
-        answer = (written or "").strip()
+        answer = "" if problem else (written or "").strip()  # a reply cut at its token limit replaces nothing
         if not answer:
             why = f"no answer written ({problem or 'empty reply'})"
             yield _say(f"- {why}; the answer stays as drafted\n")
@@ -505,7 +509,7 @@ class Evidence:
                 with stage("arithmetic", CHECK):
                     answer, fixed, _ = fix_arithmetic(answer, v.arithmetic_rel_tol, v.arithmetic_prefixes,
                                                       question if v.keep_quotes else "", v.arithmetic_strict_parse,
-                                                      v.arithmetic_max_change)
+                                                      v.arithmetic_max_change, latex=v.arithmetic_latex)
                 lines += [f"- arithmetic: {a['expression']} = {a['stated']} → {a['fixed']}\n"
                           for a in fixed if "note" not in a]
             names = v.checkers if route is None or route.checks_claims() else []  # the domain checkers need sources
@@ -551,6 +555,6 @@ class Evidence:
                 ind.own[key(e.id)] = e
         if (v := self.verifier).arithmetic_check and (wrong := wrong_computations(
                 list(ind.own.values()), v.arithmetic_rel_tol, v.arithmetic_prefixes, v.arithmetic_strict_parse,
-                v.arithmetic_max_change, conversation if v.keep_quotes else "")):
+                v.arithmetic_max_change, conversation if v.keep_quotes else "", v.arithmetic_latex)):
             yield _say("".join(f"- independent: {line[2:]}" for line in wrong))
         settle(list(ind.own.values()), self.cfg.strong_words)
