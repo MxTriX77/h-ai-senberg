@@ -7,13 +7,13 @@ import logging
 
 import pytest
 
-from conftest import content
+from conftest import content, finish, reasoning, tool_call
 from haisenberg.agent import Agent
 from haisenberg.config import PROFILE_ENV, ConfigError, load_config
 from haisenberg.l1.store import L1Store
 from haisenberg.llm import estimate_tokens
 from haisenberg.router import NEEDS, REQUEST_TYPES, Route
-from haisenberg.tools import Knowledge
+from haisenberg.tools import Knowledge, Sources
 from test_agent import limit_output
 from test_config import base, write, write_profile
 from test_router import Kinds, no_env  # noqa: F401 (a fixture)
@@ -76,12 +76,30 @@ def test_shipped_parts_and_chat_request(tmp_path, no_env):
 def test_the_parts_say_what_the_prompts_say(tmp_path, no_env):
     cfg = load_config(write(tmp_path))
     r, p = cfg.routing, cfg.reasoning_policy
-    assert words("".join(part.text for part in r.system_parts)) == words(p.system_prompt)
-    assert words("".join(part.text for part in r.tool_parts)) == words(p.tool_prompt)
+    assert "".join(part.text for part in r.system_parts) == p.system_prompt  # character for character
+    assert "".join(part.text for part in r.tool_parts) == p.tool_prompt
+
+
+def test_the_shipped_cut(tmp_path, no_env):
+    """Each shipped part in order: its `when`, its first and its last three words (a moved boundary shows here)."""
+    r = load_config(write(tmp_path)).routing
+    cut = [(p.when, " ".join(p.text.split()[:3]), " ".join(p.text.split()[-3:]))
+           for p in [*r.system_parts, *r.tool_parts]]
+    assert cut == [
+        ("always", "You are a", "assistant. Answer precisely."),
+        ("calculation", "Use the units", "with its unit."),
+        ("always", "If you are", "data or quotes."),
+        ("audit", "When the evidence", "replacement as fact."),
+        ("calculation", "Before you use", "before its cause."),
+        ("always", "Follow every explicit", "how it looks."),
+        ("sources", "You can look", "your own knowledge."),
+        ("calculation", "Compute every number", "depends on it."),
+    ]
 
 
 @pytest.mark.parametrize("key, change, named", [
-    ("system_parts", lambda parts: parts[0].update(when="maths"), r"routing\.system_parts\.0\.when: .*'maths' is not one of"),
+    ("system_parts", lambda parts: parts[0].update(when="maths"),
+     r"routing\.system_parts\.0\.when: .*'maths' is not one of"),
     ("tool_parts", lambda parts: parts[1].update(text="  \n"), r"routing\.tool_parts\.1\.text: .*must not be empty"),
     ("system_parts", lambda parts: parts.clear(), r"routing\.system_parts"),
     ("tool_parts", lambda parts: parts[0].pop("when"), r"routing\.tool_parts\.0\.when"),
@@ -135,23 +153,36 @@ def agent(cfg, fake, knowledge):
     return Agent(cfg, fake.client(cfg.model_backend), knowledge)
 
 
-async def answer(a, fake, route=None, history=HI):
+async def answer(a, fake, route=None, history=HI, replies=()):
     """(the items, the request bodies after the router's) of one answer by agent `a`; `route`: the router's reply,
-    None for an agent without the router. Every reasoner call is answered `OK`."""
+    None for an agent without the router; `replies`: the model's replies after it, then every call is answered
+    `OK`."""
     fake.requests.clear()
-    fake.scripts, fake.chunks = [[content(route)]] if route else [], [content("OK")]
+    fake.scripts, fake.chunks = [*([[content(route)]] if route else []), *replies], [content("OK")]
     items = [i async for i in a.run(history)]
     return items, fake.bodies[1 if route else 0:]
 
 
+def raw(fake, route):
+    """The raw request bodies of the last answer, after the router's."""
+    return [r.content for r in fake.requests][1 if route else 0:]
+
+
+LOOKUP = [tool_call("lookup_compound", '{"query": "caffeine"}', call_id="c1"), finish("tool_calls")]
+
+
 @pytest.mark.anyio
-async def test_everything_on_is_the_unrouted_message(cfg, fake, k):
-    _, [routed] = await answer(agent(cfg, fake, k), fake, reply("audit", True, True))
+@pytest.mark.parametrize("route, fallback", [(reply("audit", True, True), None),
+                                             ("Audit, I think.", "no JSON object")], ids=["audit", "fallback"])
+async def test_everything_on_is_the_unrouted_request(cfg, fake, k, route, fallback):
+    question = [{"role": "user", "content": "What is the molar mass of caffeine?"}]
+    items, bodies = await answer(agent(cfg, fake, k), fake, route, question, [LOOKUP])
+    routed = raw(fake, route)
+    assert next(i["route"] for i in items if "route" in i)["fallback"] == fallback
     cfg.routing.enabled = False
-    _, [plain] = await answer(agent(cfg, fake, k), fake)
-    assert words(system(routed)) == words(system(plain))  # the same sentences in the same order
-    assert names(routed["tools"]) == FIVE and routed["tools"] == plain["tools"]
-    assert {**routed, "messages": routed["messages"][1:]} == {**plain, "messages": plain["messages"][1:]}
+    await answer(agent(cfg, fake, k), fake, None, question, [LOOKUP])
+    assert routed == raw(fake, None) and len(routed) == 2  # a lookup round and the answer, byte for byte
+    assert names(bodies[0]["tools"]) == FIVE
 
 
 @pytest.mark.anyio
@@ -246,7 +277,8 @@ async def test_a_greeting(cfg, fake, k, sources, calculation):
     assert "> route: chat;" in trace(items) and "> thinking budget" not in trace(items)
     tb.field = ""  # no budget field: the model's max_tokens
     _, [body] = await answer(agent(cfg, fake, k), fake, reply("chat", sources, calculation, facts=False))
-    assert body["max_tokens"] == cfg.model_backend.max_tokens and body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["max_tokens"] == cfg.model_backend.max_tokens
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
 
 
 @pytest.mark.anyio
@@ -326,11 +358,75 @@ async def test_recorded_only(cfg, fake, k):
     assert on == off and "> route: factual;" in trace(items)
 
 
+# --- tools a route does not keep, and the final-answer retry -----------------------------------------
+
+XML_CALC = ("<tool_call>\n<function=calculate>\n<parameter=expressions>\n0.48 * 1000\n</parameter>\n</function>\n"
+            "</tool_call>")
+
+
 @pytest.mark.anyio
-async def test_the_fallback_applies(cfg, fake, k):
-    items, [routed] = await answer(agent(cfg, fake, k), fake, "Audit, I think.")
-    assert next(i["route"] for i in items if "route" in i)["fallback"] == "no JSON object"
-    cfg.routing.enabled = False
-    _, [plain] = await answer(agent(cfg, fake, k), fake)
-    assert names(routed["tools"]) == FIVE and routed["tools"] == plain["tools"]
-    assert words(system(routed)) == words(system(plain))
+@pytest.mark.parametrize("route, kept", [(reply("factual", False, False), []),
+                                         (reply("chat", False, False, facts=False), []),
+                                         (reply("factual", True, False), FIVE[:3])], ids=["no-tool", "chat", "sources"])
+async def test_a_calculation_written_on_a_route_without_the_calculator(cfg, fake, k, route, kept):
+    items, bodies = await answer(agent(cfg, fake, k), fake, route, replies=[[content(XML_CALC)], [content("480 g.")]])
+    assert "\n\n> tool call written as text: removed, final answer asked again\n" in trace(items)
+    assert "> calculate(" not in trace(items) and len(bodies) == 2  # not run: the draft, then the retry
+    retry = bodies[1]
+    assert not any(m["role"] == "tool" or m.get("tool_calls") for m in retry["messages"])
+    if kept:
+        assert names(retry["tools"]) == kept and retry["tool_choice"] == "none"
+    else:
+        assert "tools" not in retry and "tool_choice" not in retry
+    assert "".join(i.get("content", "") for i in items) == "480 g."
+
+
+@pytest.mark.anyio
+async def test_a_tool_call_the_route_does_not_keep(cfg, fake, k, built_store):
+    args = '{"expressions": ["2 * 3"]}'
+    cfg.reasoning_policy.tools_off = ["calculate", "compute"]  # what Knowledge itself answers for an unknown tool
+    unknown = Knowledge(L1Store(built_store), cfg).run("calculate", args, Sources())[0]
+    cfg.reasoning_policy.tools_off = []
+    calc = [tool_call("calculate", args, call_id="k1"), finish("tool_calls")]
+    items, bodies = await answer(agent(cfg, fake, k), fake, reply("factual", True, False), replies=[calc])
+    assert unknown == "Error: unknown tool 'calculate'; available: search_knowledge, lookup_compound, lookup_constant"
+    assert bodies[1]["messages"][-1] == {"role": "tool", "tool_call_id": "k1", "content": unknown}
+    assert f"- error: {unknown[len('Error: '):]}\n" in trace(items) and "2 * 3 = 6" not in trace(items)
+
+
+@pytest.mark.anyio
+async def test_a_routed_retry_without_tools(cfg, fake, k):
+    empty = [reasoning("all of it in the thinking"), finish("stop")]
+    items, bodies = await answer(agent(cfg, fake, k), fake, reply("factual", False, False), replies=[empty])
+    assert "\n\n> empty answer: final answer asked again\n" in trace(items) and len(bodies) == 2
+    retry = bodies[1]
+    assert "tools" not in retry and "tool_choice" not in retry and FIELD not in retry
+    assert {f: retry[f] for f in cfg.reasoning_policy.answer_retry_request} == cfg.reasoning_policy.answer_retry_request
+
+
+@pytest.mark.anyio
+async def test_the_chat_retry_follows_the_chat_request(cfg, fake, k):
+    p, tb = cfg.reasoning_policy, cfg.reasoning_policy.thinking_budget
+    cfg.routing.chat_request = {"chat_template_kwargs": {"enable_thinking": True}, "temperature": 0.3}
+    p.answer_retry_request = {"chat_template_kwargs": {"enable_thinking": False}}
+    empty = [reasoning("all of it in the thinking"), finish("stop")]
+    _, [first, retry] = await answer(agent(cfg, fake, k), fake, reply("chat", False, False, facts=False),
+                                     replies=[empty])
+    assert first["max_tokens"] == retry["max_tokens"] == tb.answer_tokens
+    assert first["temperature"] == retry["temperature"] == 0.3  # the chat request, in both
+    assert first["chat_template_kwargs"] == {"enable_thinking": True}
+    assert retry["chat_template_kwargs"] == {"enable_thinking": False}  # answer_retry_request merged last
+    assert not any(f in body for body in (first, retry) for f in ("tools", "tool_choice", FIELD))
+
+
+@pytest.mark.anyio
+async def test_a_sources_part_needs_a_knowledge_tool(cfg, fake, built_store):
+    p, r = cfg.reasoning_policy, cfg.routing
+    p.tools_off = ["search_knowledge", "lookup_compound", "lookup_constant"]
+    p.enable_multi_hop_verification = False
+    r.enabled = r.apply = True
+    _, [body] = await answer(agent(cfg, fake, Knowledge(L1Store(built_store), cfg)), fake, reply("audit", True, True))
+    assert names(body["tools"]) == ["calculate", "compute"]
+    assert system(body) == (p.system_prompt.rstrip() + "\n\n" + texts(r.tool_parts, "calculation").rstrip() + "\n"
+                            + p.compute_prompt)
+    assert "[S1]" not in system(body)
