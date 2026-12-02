@@ -20,7 +20,7 @@ from .config import EmbeddingConfig, ModelBackendConfig
 
 RETRY_S = 2.0  # pause between attempts while the backend is unreachable or loading
 PER_MESSAGE = 8  # tokens a chat template adds per message (role markers), for the estimate below
-CASED = ("Lu", "Ll", "Lt")  # Unicode categories of the letters safe_tokens counts at chars_per_token, with white space
+CASED = ("Ll",)  # the Unicode category of the letters safe_tokens counts at chars_per_token (lowercase)
 
 
 def estimate_tokens(messages: list[dict[str, Any]], chars_per_token: float, tools: list | None = None) -> int:
@@ -36,9 +36,12 @@ def estimate_tokens(messages: list[dict[str, Any]], chars_per_token: float, tool
 
 
 def safe_tokens(messages: list[dict[str, Any]], chars_per_token: float) -> int:
-    """Tokens of chat messages by a count that is safe for dense text: the texts estimate_tokens counts, with
-    cased letters and white space at chars_per_token and every other character (a digit, a punctuation mark, a
-    symbol, a letter of an uncased script) as one token, plus the same allowance per message and per tool call (the
+    """Tokens of chat messages by a count that is a bound for everything but lowercase text: the texts
+    estimate_tokens counts, with white space and lowercase letters of at most two bytes in UTF-8 (Latin, Greek,
+    Cyrillic, Armenian; not the lowercase of fullwidth, small-capital, mathematical or rarer letters, which the
+    tokenizer splits finely) at chars_per_token, and every other character at its length in UTF-8 bytes (a
+    byte-level tokenizer never makes more tokens than a text has bytes: a digit, a mark or a capital Latin letter
+    one, a Chinese character three, an emoji four), plus the same allowance per message and per tool call (the
     template's markup around a call is in no text: on the logged calls of the 9B up to 6 tokens per call more than
     the texts of the call)."""
     texts, calls = [], 0
@@ -49,26 +52,38 @@ def safe_tokens(messages: list[dict[str, Any]], chars_per_token: float) -> int:
             fn = call.get("function") or {}
             texts += [fn.get("name") or "", fn.get("arguments") or ""]
             calls += 1
-    cheap = sum(_cheap(ch) for text in texts for ch in text)
-    return math.ceil(cheap / chars_per_token) + sum(map(len, texts)) - cheap + PER_MESSAGE * (len(messages) + calls)
+    cheap = dear = 0
+    for ch in (ch for text in texts for ch in text):
+        if _cheap(ch):
+            cheap += 1
+        else:
+            dear += _bytes(ch)
+    return math.ceil(cheap / chars_per_token) + dear + PER_MESSAGE * (len(messages) + calls)
 
 
 def safe_prefix(text: str, tokens: int, chars_per_token: float) -> str:
     """The longest start of `text` that the rule of safe_tokens counts as at most `tokens` (the text alone)."""
-    cheap = other = 0
+    cheap = dear = 0
     for i, ch in enumerate(text):
         if _cheap(ch):
             cheap += 1
         else:
-            other += 1
-        if math.ceil(cheap / chars_per_token) + other > tokens:
+            dear += _bytes(ch)
+        if math.ceil(cheap / chars_per_token) + dear > tokens:
             return text[:i]
     return text
 
 
 def _cheap(ch: str) -> bool:
-    """A cased letter or white space: what safe_tokens counts at chars_per_token."""
-    return ch.isspace() or unicodedata.category(ch) in CASED
+    """White space or a lowercase letter of at most two bytes in UTF-8: what safe_tokens counts at
+    chars_per_token."""
+    return ch.isspace() or (ord(ch) < 0x800 and unicodedata.category(ch) in CASED)
+
+
+def _bytes(ch: str) -> int:
+    """The length of a character in UTF-8."""
+    code = ord(ch)
+    return 1 if code < 0x80 else 2 if code < 0x800 else 3 if code < 0x10000 else 4
 
 
 class UpstreamError(Exception):

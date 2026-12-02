@@ -27,7 +27,7 @@ from typing import Any
 
 from .config import Config, PromptPart, ThinkingBudgetConfig, ToolCallMarkup
 from .evidence import _LOOKALIKE, Evidence, Settled, listed_items
-from .llm import LLMClient, UpstreamError, estimate_tokens, safe_prefix, safe_tokens
+from .llm import PER_MESSAGE, LLMClient, UpstreamError, estimate_tokens, safe_prefix, safe_tokens
 from .router import Route, Router
 from .tools import CALC_TOOLS, CALCULATE, COMPUTE, Knowledge, Sources
 from .verifier import Verification, Verifier, calculator_results, read_numbers, strip_cites
@@ -224,15 +224,15 @@ class Agent:
     def _estimate(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], strict: bool = False) -> int:
         """Prompt tokens of a call with these messages, counting the tools offered in the answer. With
         keep_conversation: the head (the system message, if the messages start with one, and the tools) as the
-        smaller of today's estimate and the smallest prompt the backend reported with it, then each later message by
-        _count."""
+        smaller of today's estimate and the smallest prompt the backend reported with it, the allowance per message
+        once for the request (the template's prompt for the reply), then each later message by _count."""
         if not self.keep:
             return estimate_tokens(messages, self.chars_per_token, tools)
         n = 1 if messages and messages[0]["role"] == "system" else 0
         head = estimate_tokens(messages[:n], self.chars_per_token, tools)  # the application's own prose and schemas
         if (measured := self.heads.get(_head(messages[:n], tools))) is not None:
             head = min(head, measured)
-        return head + sum(self._count(m, strict) for m in messages[n:])
+        return head + PER_MESSAGE + sum(self._count(m, strict) for m in messages[n:])
 
     def _count(self, message: dict[str, Any], strict: bool = False) -> int:
         """One message of the conversation with keep_conversation: by the safe count, or with `strict` (after a
@@ -324,10 +324,13 @@ class Agent:
                 continue
             finally:
                 await call.aclose()
-            if self.keep and reply.prompt_tokens and "tool_choice" not in fields:
+            sent = fields.get("tools", [])
+            if (self.keep and reply.prompt_tokens and "tool_choice" not in fields
+                    and reply.prompt_tokens * 8 >= estimate_tokens(messages, 1, sent) - PER_MESSAGE * len(messages)):
                 # a real prompt holds its head, so the smallest one reported bounds it (not after tool_choice "none":
-                # a backend may leave the tools out of such a prompt)
-                key = _head(head, fields.get("tools", []))
+                # a backend may leave the tools out of such a prompt; not a report below an eighth of the request's
+                # characters, which no text reaches: a backend that counts only what it read anew after a cache hit)
+                key = _head(head, sent)
                 self.heads[key] = min(reply.prompt_tokens, self.heads.get(key, reply.prompt_tokens))
             calls = reply.tool_calls() if may_call else []
             cut = final = False
@@ -486,12 +489,10 @@ def _sendable(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _share(budget: int, tools: list[dict[str, Any]]) -> int:
     """Prompt tokens the system message and the history may use with keep_conversation: half of the budget when a
-    knowledge tool is offered (its results need the rest), seven eighths when only calculator tools are, all of it
-    when none is."""
+    knowledge tool is offered (its results need the rest), three fifths otherwise; what stays free is also the
+    margin for lowercase text the count cannot bound (two thirds of its real tokens at worst, measured)."""
     names = {t["function"]["name"] for t in tools}
-    if names - set(CALC_TOOLS):
-        return budget // 2
-    return budget * 7 // 8 if names else budget
+    return budget // 2 if names - set(CALC_TOOLS) else budget * 3 // 5
 
 
 def _head(system: list[dict[str, Any]], tools: list[dict[str, Any]]) -> tuple[str, tuple[str, ...]]:
