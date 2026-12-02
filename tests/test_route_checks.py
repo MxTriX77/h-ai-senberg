@@ -12,6 +12,9 @@ from haisenberg.router import REQUEST_TYPES, Route
 from haisenberg.stages import CHECK, TOOL, recording
 from haisenberg.tools import Knowledge, Sources
 from haisenberg.verifier import Verifier, strip_cites
+from test_evidence import AGREE, SETTLED, V2
+from test_evidence import DRAFT as LEDGER_DRAFT
+from test_evidence import TASK as LEDGER_TASK
 from test_route_apply import reply
 
 QUESTION = "How many eggs does the box hold, and when does benzene boil?"
@@ -64,12 +67,12 @@ def knowledge(cfg, built_store):
     return Knowledge(L1Store(built_store), cfg)
 
 
-async def verify(cfg, fake, knowledge, route=None):
-    """(the Verification, the reasoning lines, the request bodies, the stage names) of one check of DRAFT."""
+async def verify(cfg, fake, knowledge, route=None, question=QUESTION, draft=DRAFT):
+    """(the Verification, the reasoning lines, the request bodies, the stage names) of one check of `draft`."""
     fake.requests.clear()
     with recording() as log:
         items = [i async for i in Verifier(cfg, fake.client(cfg.model_backend), knowledge).verify(
-            QUESTION, DRAFT, Sources(), route=route)]
+            question, draft, Sources(), route=route)]
     return items[-1], items[:-1], fake.bodies, stage_names(log)
 
 
@@ -84,6 +87,28 @@ async def test_no_sources_arithmetic_still_checked(cfg, fake, knowledge):
     assert r["claims"] == [] and r["judge_calls"] == [] and r["checks"] == [] and r["sources"] == {}
     assert not bodies and stages == ["arithmetic"]  # no domain checker, no claim stage, no model call
     assert "Arithmetic: 1 calculation recomputed, 1 fixed" in "".join(i["reasoning_content"] for i in lines)
+
+
+@pytest.mark.anyio
+async def test_no_sources_the_fix_is_carried_forward(cfg, fake, knowledge):
+    cfg.verifier.carry_fixes_forward = True  # off in the test config
+    question = "A bar has three portions of 150 kcal each, and a walk burns 200 kcal. How much energy is left?"
+    draft = ("Energy: 3 × 150 = 350 kcal.\nThe bar gives 350 kcal, so after the walk 350 − 200 = 150 kcal are left."
+             " So 150 kcal remain.")
+    result, _, bodies, stages = await verify(cfg, fake, knowledge, Route("analytic", False, False, True), question, draft)
+    assert result.answer == ("Energy: 3 × 150 = 450 kcal.\nThe bar gives 450 kcal, so after the walk"
+                             " 450 − 200 = 250 kcal are left. So 150 kcal remain.")
+    assert stages == ["arithmetic", "carry_forward"] and not bodies and result.claims == []
+
+
+@pytest.mark.anyio
+async def test_no_sources_the_fix_reaches_the_answer_line(cfg, fake, knowledge):
+    assert cfg.verifier.arithmetic_answer_lines  # on in the test config
+    draft = "The mass of CaO is 0.0500 × 56.08 = 3.80 g.\n\nA1: 3.80 g"
+    result, _, bodies, _ = await verify(cfg, fake, knowledge, Route("factual", True, False, True), "What mass forms?",
+                                        draft)
+    assert result.answer == "The mass of CaO is 0.0500 × 56.08 = 2.80 g.\n\nA1: 2.80 g"
+    assert [a.get("on") for a in result.arithmetic] == [None, "answer line"] and not bodies
 
 
 @pytest.mark.anyio
@@ -130,6 +155,27 @@ def test_the_ledgers_trigger(cfg, fake, text, route, n):
     ev = Evidence(cfg, fake.client(cfg.model_backend), checks=False)
     assert len(ev.triggered(text, route)) == n
     assert ev.triggered(text, route) == (listed_items(text, cfg.evidence.min_items) if n else [])
+
+
+WRITTEN = "C2 is false. Water forms as H2 + O2 → H2O, and 12 × 12 = 154."
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("route, balanced", [
+    (None, True),  # no route: as before
+    (Route("audit", True, True, True), True),
+    (Route("audit", False, False, True), False),
+], ids=["no-route", "audit-sources", "audit-no-sources"])
+async def test_the_writers_domain_checkers_follow_sources(cfg, fake, route, balanced):
+    cfg.verifier.checkers = ["element_balance"]  # off in the shipped config (D-051)
+    fake.scripts = [[content(V2)], [content(WRITTEN)]]  # a ledger the rules change, so the writer writes
+    ev = Evidence(cfg, fake.client(cfg.model_backend), checks=True)
+    with recording() as log:
+        items = [i async for i in ev.run([{"role": "user", "content": LEDGER_TASK}], listed_items(LEDGER_TASK, 3),
+                                         LEDGER_DRAFT, "", **({"route": route} if route else {}))]
+    equation = "2H2 + O2 → 2H2O" if balanced else "H2 + O2 → H2O"
+    assert items[-1].answer == f"C2 is false. Water forms as {equation}, and 12 × 12 = 144."  # arithmetic: every route
+    assert ("checkers" in stage_names(log)) == balanced and "arithmetic" in stage_names(log)
 
 
 # --- the loop ----------------------------------------------------------------------------------------
@@ -208,6 +254,20 @@ async def test_an_audit_with_too_few_items(cfg, fake, loop):
     items, bodies, log = await run(cfg, fake, loop, TWO, route=reply("audit", True, True))
     assert cfg.evidence.ledger_prompt not in prompts(bodies) and "ledger" not in model_stages(log)
     assert "ledger" not in report(items) and cfg.verifier.judge_prompt in prompts(bodies)  # the other checks ran
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("request_type, judged", [("audit", 3), ("analytic", 0)])
+async def test_the_independent_judgments_follow_the_audit(cfg, fake, request_type, judged):
+    cfg.evidence.enabled = cfg.evidence.independent = True
+    cfg.routing.enabled = cfg.routing.apply = True
+    fake.scripts = [[content(reply(request_type, False, True))], [content(LEDGER_DRAFT)], [content(SETTLED)], *AGREE]
+    with recording() as log:  # no store: no verifier, the ledger alone after the reasoner
+        items = [i async for i in Agent(cfg, fake.client(cfg.model_backend), Knowledge.open(cfg)).run(
+            [{"role": "user", "content": LEDGER_TASK}])]
+    assert model_stages(log).count("independent") == judged
+    assert model_stages(log) == ["router", "reasoner", *(["ledger"] if judged else []), *["independent"] * judged]
+    assert ("ledger" in report(items)) == bool(judged)
 
 
 @pytest.mark.anyio
