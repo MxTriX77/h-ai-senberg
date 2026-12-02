@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import time
+import unicodedata
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -19,6 +20,7 @@ from .config import EmbeddingConfig, ModelBackendConfig
 
 RETRY_S = 2.0  # pause between attempts while the backend is unreachable or loading
 PER_MESSAGE = 8  # tokens a chat template adds per message (role markers), for the estimate below
+CASED = ("Lu", "Ll", "Lt")  # Unicode categories of the letters safe_tokens counts at chars_per_token, with white space
 
 
 def estimate_tokens(messages: list[dict[str, Any]], chars_per_token: float, tools: list | None = None) -> int:
@@ -31,6 +33,39 @@ def estimate_tokens(messages: list[dict[str, Any]], chars_per_token: float, tool
             fn = call.get("function") or {}
             chars += len(fn.get("name") or "") + len(fn.get("arguments") or "")
     return math.ceil(chars / chars_per_token) + PER_MESSAGE * len(messages)
+
+
+def safe_tokens(messages: list[dict[str, Any]], chars_per_token: float, tools: list | None = None) -> int:
+    """Prompt tokens of a chat request by a count that is safe for dense text: the texts estimate_tokens counts, with
+    cased letters and white space at chars_per_token and every other character (a digit, a punctuation mark, a
+    symbol, a letter of an uncased script) as one token, plus the same allowance per message."""
+    texts = [json.dumps(tools, ensure_ascii=False)] if tools else []
+    for m in messages:
+        c = m.get("content") or ""
+        texts += [c] if isinstance(c, str) else [p.get("text", "") for p in c if isinstance(p, dict)]
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            texts += [fn.get("name") or "", fn.get("arguments") or ""]
+    cheap = sum(_cheap(ch) for text in texts for ch in text)
+    return math.ceil(cheap / chars_per_token) + sum(map(len, texts)) - cheap + PER_MESSAGE * len(messages)
+
+
+def safe_prefix(text: str, tokens: int, chars_per_token: float) -> str:
+    """The longest start of `text` that the rule of safe_tokens counts as at most `tokens` (the text alone)."""
+    cheap = other = 0
+    for i, ch in enumerate(text):
+        if _cheap(ch):
+            cheap += 1
+        else:
+            other += 1
+        if math.ceil(cheap / chars_per_token) + other > tokens:
+            return text[:i]
+    return text
+
+
+def _cheap(ch: str) -> bool:
+    """A cased letter or white space: what safe_tokens counts at chars_per_token."""
+    return ch.isspace() or unicodedata.category(ch) in CASED
 
 
 class UpstreamError(Exception):

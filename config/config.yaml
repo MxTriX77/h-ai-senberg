@@ -22,6 +22,12 @@ model_backend:
   wait_s: 300                              # retry a backend that refuses connections or answers 503 (loading, restarting)
   context_tokens: null                     # backend context in tokens; null = llama_server.ctx_size
   chars_per_token: 2.0                     # token estimate for the context budget (real tool results: 2.4-5.2)
+  usage_request:                           # with reasoning_policy.keep_conversation: fields merged into the reasoner's
+    stream_options: {include_usage: true}  # calls so that the backend reports its token counts (OpenAI: usage in the
+                                           # last chunk; the head is then counted as measured); {} sends nothing (a
+                                           # backend that rejects the option: the head keeps its character estimate)
+  too_long_error: '(?i)context (?:size|length|window)|too long'   # what a backend's refusal for length (400/413) says
+                                           # (llama-server, OpenAI); with keep_conversation it is retried once, trimmed
   extra_body:                              # per-model sampling quirks, merged into each request
     top_p: 0.95
     top_k: 20
@@ -124,6 +130,14 @@ reasoning_policy:
     item_pattern: '(?m)^[ \t]*(?:[-*•]|\(?(?:\d{1,2}|[^\W\d_]\d{0,2})[.):])[ \t]|(?<!\w)\((?:\d{1,2}|[^\W\d_])\)(?=\s)|(?<!\w)[^\W\d_]\d{1,2}:'
                                            # one match per part: a list line (- x, 1. x, 2) x, b) x, (c) x, A1: x),
                                            # an inline (a) or (1) before a space, or an inline answer label A1:
+  keep_conversation: "${KEEP_CONVERSATION:-false}"   # KEEP_CONVERSATION: the context budget keeps the conversation
+                                           # (layer `keep_conversation`): the system message and history may use half
+                                           # of the prompt budget with a knowledge tool offered, 7/8 with calculator
+                                           # tools only, all of it with none; the head counted as the backend measured
+                                           # it (model_backend.usage_request); cased letters and white space at
+                                           # chars_per_token, every other character one token; a refusal for length
+                                           # (model_backend.too_long_error) retried once; left-out turns said. Off
+                                           # until its A/B
 
 routing:                                   # request routing: one short call sorts the last user message before the
                                            # reasoner (what kind of request, outside facts, the offline sources, exact

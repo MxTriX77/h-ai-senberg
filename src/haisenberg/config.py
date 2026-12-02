@@ -57,12 +57,25 @@ class ModelBackendConfig(_Section):
     wait_s: NonNegativeFloat  # retry a backend that refuses connections or answers 503 this long
     context_tokens: PositiveInt | None = None  # None = llama_server.ctx_size
     chars_per_token: PositiveFloat  # token estimate for the context budget
+    usage_request: dict[str, Any] = {}  # with keep_conversation: fields merged into the reasoner's calls for usage
+    too_long_error: str  # regex: the message of a backend's refusal for length (keep_conversation retries once)
     extra_body: dict[str, Any] = {}
 
     @field_validator("seed", mode="before")
     @classmethod
     def _empty_seed(cls, v: Any) -> Any:
         return None if v == "" else v
+
+    @field_validator("too_long_error")
+    @classmethod
+    def _regex(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        try:
+            re.compile(v)
+        except re.error as e:
+            raise ValueError(f"invalid regular expression: {e}") from None
+        return v
 
 
 class ToolCallMarkup(_Section):
@@ -147,6 +160,7 @@ class ReasoningPolicyConfig(_Section):
     answer_retry_prompt: str  # the user turn that asks again for the final answer
     answer_retry_request: dict[str, Any] = {}  # fields merged into that call (e.g. thinking off)
     thinking_budget: ThinkingBudgetConfig
+    keep_conversation: bool  # the context budget: reserve by tools, the head as measured, the safe count (layer switch)
 
     @field_validator("system_prompt", "tool_prompt", "compute_prompt", "answer_retry_prompt")
     @classmethod
@@ -629,10 +643,10 @@ def _read_yaml(path: Path) -> dict:
 
 
 def _merge(base: dict, overlay: dict) -> dict:
-    """Overlay wins; nested sections merge key by key, other values are replaced."""
+    """Overlay wins; nested sections merge key by key, other values (and an empty mapping) are replaced."""
     out = dict(base)
     for key, value in overlay.items():
-        if isinstance(value, dict) and isinstance(out.get(key), dict):
+        if isinstance(value, dict) and value and isinstance(out.get(key), dict):
             out[key] = _merge(out[key], value)
         else:
             out[key] = value

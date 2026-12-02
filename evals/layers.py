@@ -116,6 +116,8 @@ def registry(cfg: Config) -> list[Layer]:
                 *_tool(name)) for name in cfg.tools),
         Layer("thinking_budget", "a thinking budget per call, scaled by the question",
               f"{rp}.thinking_budget.enabled", *_thinking()),
+        Layer("keep_conversation", "the context budget keeps the conversation (reserve by tools, measured head, safe"
+              " count)", f"{rp}.keep_conversation", *_flag(rp, "keep_conversation")),
         Layer("text_tool_calls", "tool calls written as text are run or removed", f"{rp}.text_tool_calls",
               *_flag(rp, "text_tool_calls")),
         Layer("answer_retry", "an empty answer is asked for again", f"{rp}.empty_answer_retry",
