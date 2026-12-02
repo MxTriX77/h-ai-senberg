@@ -190,13 +190,13 @@ routing:                                   # request routing: one short call sor
   system_parts:                            # with apply: reasoning_policy.system_prompt cut, without rewording, into
                                            # ordered parts, each sent when the route meets its `when`: always (every
                                            # route), calculation (needs calculation), audit (an audit), sources (needs the
-                                           # sources); chat meets only always. Joined, they say the same words in the same
-                                           # order as system_prompt; when they do not (a prompt of one's own), routed calls
-                                           # carry system_prompt whole and a warning at start says so
+                                           # sources); chat meets only always. Joined, they are system_prompt character for
+                                           # character (a part cut inside a line is a quoted scalar ending in its space), so
+                                           # a route with everything on sends the unrouted requests; when they do not say
+                                           # its words in its order (a prompt of one's own), routed calls carry
+                                           # system_prompt whole and a warning at start says so
     - when: always
-      text: |
-        You are a careful, helpful assistant.
-        Answer precisely.
+      text: "You are a careful, helpful assistant.\nAnswer precisely. "
     - when: calculation
       text: |
         Use the units the question uses, or SI units when it gives none.

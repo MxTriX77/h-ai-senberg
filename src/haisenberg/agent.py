@@ -179,17 +179,24 @@ class Agent:
             system = _joined(system, "\n", p.compute_prompt)
         return system
 
-    def _calculations(self, written: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """The calculate calls among calls written as text that cannot run as a round: run anyway (plain code)."""
-        run = self.policy.run_written_calculations and self.knowledge.calculator
+    def _calculations(self, written: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The calculate calls among calls written as text that cannot run as a round: run anyway (plain code), when
+        the calculator is among the answer's tools."""
+        run = self.policy.run_written_calculations and any(t["function"]["name"] == CALCULATE for t in tools)
         return [c for c in written if c["function"]["name"] == CALCULATE] if run else []
 
     def _run_tool(self, messages: list[dict[str, Any]], call: dict[str, Any], sources: Sources,
                   budget: int, tools: list[dict[str, Any]]) -> tuple[str, bool]:
         """Run one tool call and append its result, shortened to fit the prompt budget of the call that reads it:
-        (the result lines for the reasoning, whether the result fitted)."""
+        (the result lines for the reasoning, whether the result fitted). A configured tool that is not among the
+        answer's tools (the route does not keep it) is not run: it gets the error of an unknown tool."""
         fn = call["function"]
-        result, lines, _ = self.knowledge.run(fn["name"], fn["arguments"], sources)
+        offered = [t["function"]["name"] for t in tools]
+        if fn["name"] not in offered and any(t["function"]["name"] == fn["name"] for t in self.knowledge.tools):
+            why = f"unknown tool {fn['name']!r}; available: {', '.join(offered) or 'none'}"  # Knowledge's wording
+            result, lines = f"Error: {why}", [f"error: {why}"]
+        else:
+            result, lines, _ = self.knowledge.run(fn["name"], fn["arguments"], sources)
         shown = "".join(f"- {line}\n" for line in lines) + "\n"
         message = {"role": "tool", "tool_call_id": call["id"], "content": ""}
         room = int((budget - self._estimate([*messages, message], tools)) * self.chars_per_token)
@@ -277,7 +284,7 @@ class Agent:
                 if written:  # the template's tool-call text in the reply: run it if allowed, else drop it and ask again
                     names = {t["function"]["name"] for t in offered}
                     run = may_call and all(c["function"]["name"] in names for c in written)
-                    calc = [] if run else self._calculations(written)  # run all the same, then ask again
+                    calc = [] if run else self._calculations(written, tools)  # run all the same, then ask again
                     note = "run" if run else f"{_fate(written, calc)}, final answer asked again"
                     yield {"reasoning_content": f"\n\n> tool call written as text: {note}\n"}
                     cut, final = self.markup.cut(reply.content), bool(calc)
@@ -308,7 +315,9 @@ class Agent:
             ask_again = True
         if ask_again:  # without tools, from the conversation so far; once more after a calculation written in it
             ask = list(messages)
-            fields = {**fields, **({"tool_choice": "none"} if tools else {}), **self.policy.answer_retry_request}
+            first = thinking if chat else {}  # a chat retry: its first call's max_tokens and chat request
+            fields = {**first, **fields, **({"tool_choice": "none"} if tools else {}),
+                      **self.policy.answer_retry_request}
             tried = [("the draft", text, cut, reply)]
             for name in ("the retry", "the answer after its calculation"):
                 ask.append({"role": "user", "content": self.policy.answer_retry_prompt})
@@ -324,7 +333,7 @@ class Agent:
                 finally:
                     await call.aclose()
                 written, again = self.markup.split(retry.content) if self.markup else ([], retry.content.strip())
-                calc = self._calculations(written) if len(tried) == 1 else []  # one more call at most
+                calc = self._calculations(written, tools) if len(tried) == 1 else []  # one more call at most
                 if written:  # the retry's written calls are never dropped silently
                     note = _fate(written, calc) + (", final answer asked once more" if calc else "")
                     yield {"reasoning_content": f"\n\n> tool call written as text in the retry: {note}\n"}
