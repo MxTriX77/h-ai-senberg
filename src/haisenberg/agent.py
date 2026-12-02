@@ -5,8 +5,8 @@ verification) while it works, a `{"draft": ...}` and, after the answer as one `{
 `{"verification": report}` for in-process callers, then `{"finish_reason": ...}`. Only standard OpenAI chat fields are used (D-003),
 so any backend with tool support works. As a safety net, tool calls a chat template wrote as text are read with the
 configured patterns (`reasoning_policy.tool_call_markup`), and an empty or tool-call-only answer is asked for again once
-(written calculations are run first); an answer cut off where a call was removed gives way to the most complete one,
-and a retry cut at its token limit to any earlier answer.
+(written calculations are run first); an answer cut off where a call was removed or at its token limit gives way to
+the most complete one.
 With `evidence.enabled`, a message that lists items to judge then goes through the evidence ledger (evidence.py).
 With `routing.enabled`, the router call (router.py) comes first, and its route follows the tool rounds as a
 `{"route": ...}` item for in-process callers and a line of the reasoning. With `routing.apply` too, the route decides
@@ -445,13 +445,14 @@ class Agent:
             name, text, cut, reply = tried[-1]
             if not text:
                 yield {"reasoning_content": "\n\n> no answer on the retry\n"}
-            # Never a fragment that ends where a call was removed, nor a reply cut at its token limit over any reply
-            # that ended: the most complete answer.
+            # Never a fragment that ends where a call was removed or at its token limit: the most complete answer (the
+            # most listed items named, then a reply that ended over one cut at its limit, then one without a removed
+            # call at its end, then the longer).
             if cut or not text or reply.finish == LENGTH:
                 items = listed_items(_question(history), self.min_items)
-                if ranked := [((t[3].finish != LENGTH, _items_named(t[1], items), not t[2], len(t[1])), t)
+                if ranked := [((_items_named(t[1], items), t[3].finish != LENGTH, not t[2], len(t[1])), t)
                               for t in tried if t[1]]:
-                    (ended, named, complete, chars), (name, text, cut, reply) = max(ranked, key=lambda r: r[0])
+                    (named, ended, complete, chars), (name, text, cut, reply) = max(ranked, key=lambda r: r[0])
                     state = CUT if not ended else "complete" if complete else "ends at a removed tool call"
                     listed = f"{named} of {len(items)} listed items, " if items else ""
                     yield {"reasoning_content": f"\n\n> answer kept: {name} ({listed}{state}, {chars} characters)\n"}

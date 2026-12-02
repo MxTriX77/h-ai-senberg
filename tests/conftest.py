@@ -117,10 +117,16 @@ def fake():
     return FakeUpstream()
 
 
+STACK_VARS = ("MODEL_PROFILE", "REASONING_BUDGET")  # a shell's model stack: they set the budgets the config checks
+
+
 @pytest.fixture
-def cfg(tmp_path):
+def cfg(tmp_path, monkeypatch):
     """The shipped config, loaded from a temp copy (no .env) with an empty UI folder and no store,
-    so tests get no tools unless they pass a store, even when DATA_DIR points at real data."""
+    so tests get no tools unless they pass a store, even when DATA_DIR points at real data. A profile or thinking
+    budget the shell exported (STACK_VARS) is ignored: the config's checks see the shipped values."""
+    for name in STACK_VARS:
+        monkeypatch.delenv(name, raising=False)
     dest = tmp_path / "config" / "config.yaml"
     dest.parent.mkdir(parents=True)
     shutil.copy(REPO / "config" / "config.yaml", dest)

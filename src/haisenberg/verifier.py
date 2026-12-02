@@ -45,7 +45,7 @@ NOT_FOUND, NOT_CHECKED = "not_found", "not_checked"
 STATUSES = (SUPPORTED, PARTLY, CONTRADICTED, NOT_STATED, NOT_FOUND, NOT_CHECKED)
 _OPEN = (PARTLY, NOT_STATED, NOT_FOUND, NOT_CHECKED)  # the statuses of an unsettled claim; an earlier one says more
 NO_VERDICT = "judge: no verdict"  # the note of a claim that a judge reply has no line for
-CUT = "reply cut at its token limit"  # why a reply that ended with finish_reason LENGTH rewrites nothing
+CUT = "reply cut at its token limit"  # a reply that ended with finish_reason LENGTH, in trace lines and reasons
 
 # Same-length normalisation for reading numbers and formulas, so spans stay valid in the original text.
 _NORM = str.maketrans("−⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉  \xa0", "--+01234567890123456789   ")
@@ -1643,9 +1643,9 @@ class Verifier:
             yield _say(f"- judge failed: {e}\n")
             return
         call["reply"] = reply
-        cut = finish == LENGTH  # its verdicts count, but none of its corrections or removals rewrites a claim
-        if cut:
-            yield _say(f"- judge {CUT}: no claim is corrected or removed by it\n")
+        if finish == LENGTH:  # every whole line counts; the last one may stop mid-verdict or mid-correction
+            reply = reply[: reply.rfind("\n") + 1]
+            yield _say(f"- judge {CUT}: its unfinished last line is not read\n")
         verdicts = parse_verdicts(reply, given, quotes)
         for c in claims:
             if quotes and c.n not in verdicts:  # no line for it (a reply cut off, a claim left out): not rated
@@ -1691,9 +1691,6 @@ class Verifier:
             elif verdict == "contradicts" and basis and all(s.web for s in basis):  # web sources never rewrite
                 c.outcome, c.note = UNVERIFIED, (f"{c.note}, not applied: a web source differs"
                                                  f" ({', '.join(s.id for s in basis)})"
-                                                 + (f": {correction}" if correction else ""))
-            elif verdict == "contradicts" and cut:  # its line may be the one cut off mid-correction
-                c.outcome, c.note = UNVERIFIED, (f"{c.note}, not applied: {CUT}"
                                                  + (f": {correction}" if correction else ""))
             elif why:  # a rewrite, or a value no passage states: the claim stays as written
                 c.outcome, c.note = UNVERIFIED, f"{c.note}, correction not applied ({why}): {correction}"

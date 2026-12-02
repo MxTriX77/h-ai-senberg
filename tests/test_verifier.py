@@ -634,23 +634,6 @@ def test_plain_answer_is_silent(cfg, fake, knowledge):
     assert "C2 judge: contradicts S1" in steps and "C2 corrected from S1" in steps
 
 
-def test_a_judge_reply_cut_at_its_token_limit_rewrites_no_claim(cfg, fake, knowledge):
-    """The same reply as above, ended at its max_tokens: a correction in it may be the line cut off mid-sentence, so
-    none is applied; its other verdicts count (a support rewrites nothing)."""
-    fake.scripts = [
-        SEARCH_ETHANOL,
-        [content("Ethanol is a volatile, flammable, colorless liquid [S1]. It is blue [S1]. Let me know more.")],
-        [content("C1: supports S1\nC2: contradicts S1 | Ethanol is colorless.\nC3: no_claim"), finish("length")],
-    ]
-    with TestClient(create_app(cfg, fake.client(cfg.model_backend), knowledge)) as c:
-        r = chat(c)
-    assert answer(r) == "Ethanol is a volatile, flammable, colorless liquid. It is blue. Let me know more."
-    steps = reasoning_text(r)
-    assert "judge reply cut at its token limit: no claim is corrected or removed by it" in steps
-    assert "C2 judge: contradicts S1, not applied: reply cut at its token limit: Ethanol is colorless." in steps
-    assert "C1 judge: supports S1" in steps and "corrected from" not in steps and len(fake.requests) == 3
-
-
 def test_found_on_re_search(client, fake):
     fake.scripts = [
         [content("Benzene boils at 80.1 °C.")],  # no tool call, no citation: straight to re-search
@@ -1051,9 +1034,29 @@ async def test_a_reply_cut_at_the_token_limit_loses_only_its_own_lines(cfg, fake
                  'C2: supports S1 | "Ethanol (also called ethyl alcohol) is an organic compo'), finish("length")],
     ]
     report, steps, _ = await _run(cfg, fake, knowledge)
-    assert _claims(report) == [(1, "supported", ["S1"], "supported"), (2, "unverified", [], "not_stated"),
-                               (3, "unverified", [], "not_checked")]  # a cut quote is no quote; no line, no verdict
-    assert "organic compo, quote not found in S1: not_stated" in steps and "C3 judge: no verdict" in steps
+    # The unfinished last line is not read at all (before model-readiness: read, its cut quote not found, not_stated).
+    assert _claims(report) == [(1, "supported", ["S1"], "supported"), (2, "unverified", [], "not_checked"),
+                               (3, "unverified", [], "not_checked")]  # no whole line, no verdict
+    assert "judge reply cut at its token limit: its unfinished last line is not read" in steps
+    assert "C2 judge: no verdict" in steps and "C3 judge: no verdict" in steps and "quote not found" not in steps
+
+
+@pytest.mark.anyio
+async def test_a_cut_judge_reply_keeps_its_whole_lines_and_drops_the_unfinished_one(cfg, fake, knowledge):
+    """Every whole line of a reply that ended at its max_tokens counts as in any reply, a correction too (C2); the
+    last line may stop mid-correction and is never read (C3 `Ethanol is`, which as a correction would replace the
+    claim, the minimal-edit check being off)."""
+    cfg.verifier.judge_minimal_edits, cfg.verifier.max_research = False, 0
+    fake.scripts = [
+        SEARCH_ETHANOL,
+        [content("Ethanol is a volatile, flammable, colorless liquid [S1]. It is blue [S1]. It is green [S1].")],
+        [content("C1: supports S1\nC2: contradicts S1 | Ethanol is colorless.\nC3: contradicts S1 | Ethanol is"),
+         finish("length")],
+    ]
+    report, steps, answer = await _run(cfg, fake, knowledge)
+    assert answer == "Ethanol is a volatile, flammable, colorless liquid. Ethanol is colorless. It is green."
+    assert [(c["n"], c["outcome"]) for c in report["claims"]] == [(1, "supported"), (2, "corrected"), (3, "unverified")]
+    assert "its unfinished last line is not read" in steps and "C3 judge: not_said" in steps
 
 
 @pytest.mark.anyio

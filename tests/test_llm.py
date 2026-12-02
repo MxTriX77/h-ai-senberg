@@ -5,7 +5,7 @@ import httpx
 import numpy as np
 import pytest
 
-from conftest import CONNECT_ERROR, DISCONNECT, REPO, UNAVAILABLE, content, reasoning
+from conftest import CONNECT_ERROR, DISCONNECT, REPO, STACK_VARS, UNAVAILABLE, content, reasoning
 from haisenberg import llm
 from haisenberg.config import load_config
 from haisenberg.llm import EmbeddingClient, LLMClient, UpstreamError, estimate_tokens
@@ -58,7 +58,7 @@ async def test_a_null_field_is_not_sent(cfg, fake):
 async def test_shipped_request_bodies_are_unchanged(tmp_path, fake, monkeypatch, profile):
     """The shipped config and the 9B profiles have no null request field, so every kind of call sends, byte for byte,
     the body it sent before null fields were left out: the client's own fields, extra_body, then the call's."""
-    for name in ("MODEL_PROFILE", "EVAL_SEED"):
+    for name in (*STACK_VARS, "EVAL_SEED"):
         monkeypatch.delenv(name, raising=False)
     path = tmp_path / "config" / "config.yaml"
     (path.parent / "model_cfg").mkdir(parents=True)
