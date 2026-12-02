@@ -419,7 +419,7 @@ class Agent:
             finally:
                 await check.aclose()
         if self.evidence and draft and not chat and (items := self.evidence.triggered(question, routed)):
-            run = self.evidence.run(turns, items, answer, _tool_results(trail))
+            run = self.evidence.run(turns, items, answer, _tool_results(trail), routed)
             try:
                 async for item in run:
                     if isinstance(item, Settled):

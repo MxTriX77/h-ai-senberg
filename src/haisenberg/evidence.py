@@ -429,9 +429,11 @@ class Evidence:
             return None, f"failed: {e}"
 
     async def run(self, turns: list[dict[str, Any]], items: list[tuple[str, str]], draft: str,
-                  tools: str) -> AsyncIterator[dict | Settled]:
+                  tools: str, route: Route | None = None) -> AsyncIterator[dict | Settled]:
         """Yield reasoning lines, then Settled (the answer and the report). `turns`: the conversation the model
-        saw; `items`: the listed items; `draft`: the checked draft; `tools`: the tool results as text."""
+        saw; `items`: the listed items; `draft`: the checked draft; `tools`: the tool results as text; `route`: the
+        answer's applying route, None without one (a route that does not check claims, Route.checks_claims, runs no
+        domain checker on a written answer)."""
         question = next((text_of(m["content"]) for m in reversed(turns) if m["role"] == "user"), "")
         conversation = "\n\n".join(f"{m['role']}: {text_of(m.get('content'))}" for m in turns)
         listed = "".join(f"{i}: {t}\n" for i, t in items)
@@ -506,8 +508,9 @@ class Evidence:
                                                       v.arithmetic_max_change)
                 lines += [f"- arithmetic: {a['expression']} = {a['stated']} → {a['fixed']}\n"
                           for a in fixed if "note" not in a]
-            with stage("checkers", CHECK) if v.checkers else nullcontext():
-                answer, found = run_checkers(answer, v.checkers, question, v.keep_quotes, v.checkers_clear_only)
+            names = v.checkers if route is None or route.checks_claims() else []  # the domain checkers need sources
+            with stage("checkers", CHECK) if names else nullcontext():
+                answer, found = run_checkers(answer, names, question, v.keep_quotes, v.checkers_clear_only)
             lines += [f"- {c['checker']}: {c['text']!r} → {c['fixed']!r}\n" for c in found if c["fixed"] is not None]
             if lines:
                 yield _say("".join(lines))
