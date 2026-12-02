@@ -14,6 +14,7 @@ from evals import layers
 from evals.bare import Bare
 from evals.run import read_logs, run_eval
 from general_items import item, ready
+import haisenberg.agent as agent_module
 from haisenberg.agent import CUT_NOTE, Agent
 from haisenberg.config import PROFILE_ENV, ConfigError, load_config
 from haisenberg.l1.store import L1Store
@@ -63,11 +64,11 @@ def test_a_bad_expression(tmp_path, no_env, value):
 
 def test_a_profile_sets_the_values(tmp_path, no_env, monkeypatch):
     path = write(tmp_path)
-    write_profile(tmp_path, "other", {"model_backend": {"usage_request": {}, "too_long_error": "prompt is too big"},
+    write_profile(tmp_path, "other", {"model_backend": {"usage_request": None, "too_long_error": "prompt is too big"},
                                       "reasoning_policy": {"keep_conversation": True}})
     monkeypatch.setenv(PROFILE_ENV, "other")
     cfg = load_config(path)
-    assert cfg.model_backend.usage_request == {}  # an empty mapping replaces the shipped one
+    assert cfg.model_backend.usage_request is None  # null replaces the shipped mapping
     assert cfg.model_backend.too_long_error == "prompt is too big" and cfg.reasoning_policy.keep_conversation is True
     write_profile(tmp_path, "other", {"model_backend": {"usage_request": {"usage": True}}})
     assert load_config(path).model_backend.usage_request == {"stream_options": {"include_usage": True}, "usage": True}
@@ -104,7 +105,7 @@ def test_an_uncased_script_counts_each_letter():
     assert safe_tokens(one("مرحبا بالعالم"), 2.0) == 12 + 1 + PER_MESSAGE  # Arabic: 12 letters; the space at 2.0
 
 
-def test_tool_calls_tool_json_and_content_parts():
+def test_tool_calls_and_content_parts():
     call = {"role": "assistant", "content": None, "tool_calls": [
         {"id": "c1", "type": "function", "function": {"name": "calculate", "arguments": '{"expressions": ["2*3"]}'}}]}
     # calculate: 9 letters; the arguments: e x p r e s s i o n s and one space = 12 at 2.0, 12 other characters;
@@ -112,7 +113,6 @@ def test_tool_calls_tool_json_and_content_parts():
     assert safe_tokens([call], 2.0) == 5 + 6 + 12 + 2 * PER_MESSAGE
     two = {**call, "tool_calls": call["tool_calls"] * 2}
     assert safe_tokens([two], 2.0) == 21 + 24 + 3 * PER_MESSAGE  # 42 letters and spaces at 2.0, 24 marks
-    assert safe_tokens([], 2.0, [{"a": "b c"}]) == 3 + 9  # [{"a": "b c"}]: a, b, c and two spaces; 9 marks
     parts = [{"role": "user", "content": [{"type": "text", "text": "ab 12"}, {"type": "image_url"}]}]
     assert safe_tokens(parts, 2.0) == 2 + 2 + PER_MESSAGE
     assert safe_tokens([{"role": "user", "content": ""}], 2.0) == PER_MESSAGE and safe_tokens([], 2.0) == 0
@@ -208,6 +208,30 @@ async def test_the_reserve_follows_the_tools_offered(cfg, fake, k, request_type,
     assert 3 < kept < len(history) and sent[1]["role"] == "user"
 
 
+@pytest.mark.parametrize("strict", [False, True], ids=["the safe count", "every character a token"])
+def test_trimming_counts_each_message_once(cfg, fake, k, monkeypatch, strict):
+    a = agent(cfg, fake, k)
+    system = {"role": "system", "content": a._system(None, k.tools)}
+    history, room = [*turns(3000, chars=50), Q], 12288 // 2  # 3,000 earlier messages; half of the budget
+    counted = []
+
+    def counting(count):
+        def wrapper(messages, *args, **kwargs):
+            counted.extend(id(m) for m in messages)
+            return count(messages, *args, **kwargs)
+        return wrapper
+
+    for name in ("safe_tokens", "estimate_tokens"):
+        monkeypatch.setattr(agent_module, name, counting(getattr(agent_module, name)))
+    kept = a._fit_history([system], history, 12288, k.tools, strict)
+    assert sorted(counted) == sorted(id(m) for m in [system, *history])  # the head and every message once
+    monkeypatch.undo()
+    assert kept == history[-len(kept):] and kept[0]["role"] == "user" and 10 < len(kept) < 200
+    count = (lambda ms: estimate_tokens(ms, 1)) if strict else (lambda ms: sum(a._count(m) for m in ms))
+    assert a._estimate([system], k.tools) + count(kept) <= room < a._estimate([system], k.tools) + count(
+        history[-len(kept) - 2:])  # one turn more would not fit
+
+
 @pytest.mark.anyio
 async def test_a_digit_dense_history_is_counted_by_the_safe_rule(cfg, fake, built_store):
     cfg.reasoning_policy.keep_conversation, cfg.reasoning_policy.max_search_depth = True, 0  # no tool: all the budget
@@ -283,16 +307,16 @@ async def test_the_head_is_learned(cfg, fake, k):
     a = agent(cfg, fake, k)
     _, [body] = await answer(a, fake, [Q], [[content("OK"), usage(2200)]])
     system = body["messages"][0]
-    assert safe_tokens([system], CPT, k.tools) > 2200  # its character estimate
+    assert estimate_tokens([system], CPT, k.tools) > 2200  # its character estimate (today's rule)
     assert a._estimate([system], k.tools) == 2200 and a._estimate([system, Q], k.tools) == 2200 + safe_tokens([Q], CPT)
     await answer(a, fake, [*turns(2), Q], [[content("OK"), usage(5000)]])  # a larger prompt does not raise it
     assert a._estimate([system], k.tools) == 2200
     await answer(a, fake, [Q], [[content("OK"), usage(2150)]])
     assert a._estimate([system], k.tools) == 2150
     calc = [t for t in k.tools if t["function"]["name"] in ("calculate", "compute")]
-    assert a._estimate([system], calc) == safe_tokens([system], CPT, calc)  # another tool set: another head
+    assert a._estimate([system], calc) == estimate_tokens([system], CPT, calc)  # another tool set: another head
     other = {"role": "system", "content": "Be brief."}
-    assert a._estimate([other], k.tools) == safe_tokens([other], CPT, k.tools)  # another system message too
+    assert a._estimate([other], k.tools) == estimate_tokens([other], CPT, k.tools)  # another system message too
 
 
 @pytest.mark.anyio
@@ -316,13 +340,13 @@ async def test_a_backend_without_usage(cfg, fake, k):
     items, [body] = await answer(a, fake, [Q])
     system = body["messages"][0]
     assert said(items) == "OK" and a.heads == {}
-    assert a._estimate([system], k.tools) == safe_tokens([system], CPT, k.tools)  # its character estimate stays
+    assert a._estimate([system], k.tools) == estimate_tokens([system], CPT, k.tools)  # today's estimate stays
 
 
 @pytest.mark.anyio
 async def test_a_profile_without_the_usage_option(tmp_path, no_env, monkeypatch, fake, built_store):
     path = write(tmp_path)
-    write_profile(tmp_path, "other", {"model_backend": {"usage_request": {}}})
+    write_profile(tmp_path, "other", {"model_backend": {"usage_request": None}})
     monkeypatch.setenv(PROFILE_ENV, "other")
     monkeypatch.setenv("KEEP_CONVERSATION", "true")
     cfg = load_config(path)

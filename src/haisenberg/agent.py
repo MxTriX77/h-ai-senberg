@@ -148,7 +148,7 @@ class Agent:
         self.max_tokens = cfg.model_backend.max_tokens  # per call without a thinking budget (and with field "")
         self.chars_per_token = cfg.model_backend.chars_per_token
         self.keep = self.policy.keep_conversation  # the budget keeps the conversation (_share, _estimate, the retry)
-        self.usage = cfg.model_backend.usage_request if self.keep else {}  # merged into the reasoner's calls
+        self.usage = (cfg.model_backend.usage_request or {}) if self.keep else {}  # merged into the reasoner's calls
         self.too_long = re.compile(cfg.model_backend.too_long_error)
         self.heads: dict[tuple[str, tuple[str, ...]], int] = {}  # head -> the smallest prompt_tokens reported with it
         self.markup = _Markup(self.policy.tool_call_markup) if self.policy.text_tool_calls else None
@@ -224,26 +224,38 @@ class Agent:
     def _estimate(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], strict: bool = False) -> int:
         """Prompt tokens of a call with these messages, counting the tools offered in the answer. With
         keep_conversation: the head (the system message, if the messages start with one, and the tools) as the
-        smaller of its safe count and the smallest prompt the backend reported with it, the rest by the safe count,
-        or with `strict` (after a refusal for length) every character of the rest as one token."""
+        smaller of today's estimate and the smallest prompt the backend reported with it, then each later message by
+        _count."""
         if not self.keep:
             return estimate_tokens(messages, self.chars_per_token, tools)
         n = 1 if messages and messages[0]["role"] == "system" else 0
-        head = safe_tokens(messages[:n], self.chars_per_token, tools)
+        head = estimate_tokens(messages[:n], self.chars_per_token, tools)  # the application's own prose and schemas
         if (measured := self.heads.get(_head(messages[:n], tools))) is not None:
             head = min(head, measured)
-        rest = messages[n:]
-        return head + (estimate_tokens(rest, 1) if strict else safe_tokens(rest, self.chars_per_token))
+        return head + sum(self._count(m, strict) for m in messages[n:])
+
+    def _count(self, message: dict[str, Any], strict: bool = False) -> int:
+        """One message of the conversation with keep_conversation: by the safe count, or with `strict` (after a
+        refusal for length) every character as one token."""
+        return estimate_tokens([message], 1) if strict else safe_tokens([message], self.chars_per_token)
 
     def _fit_history(self, head: list[dict[str, Any]], history: list[dict[str, Any]],
                      budget: int, tools: list[dict[str, Any]], strict: bool = False) -> list[dict[str, Any]]:
         """Drop the oldest turns until the system message (`head`, empty without one) + history use at most half
         of the prompt budget (the rest is for tool results); what remains starts with a user message, and the last
-        message is always kept. With keep_conversation the share follows the tools offered (_share); `strict` keeps
-        the half and counts every character of the history as one token."""
+        message is always kept. With keep_conversation the share follows the tools offered (_share), `strict` keeps
+        the half and counts every character of the history as one token, and each message is counted once."""
         history = list(history)
-        room = _share(budget, tools) if self.keep and not strict else budget // 2
-        while len(history) > 1 and self._estimate([*head, *history], tools, strict) > room:
+        if self.keep:
+            room = budget // 2 if strict else _share(budget, tools)
+            counts = [self._count(m, strict) for m in history]
+            total, start = self._estimate(head, tools) + sum(counts), 0
+            while len(history) - start > 1 and total > room:
+                total, start = total - counts[start], start + 1
+                while len(history) - start > 1 and history[start]["role"] != "user":
+                    total, start = total - counts[start], start + 1
+            return history[start:]
+        while len(history) > 1 and self._estimate([*head, *history], tools) > budget // 2:
             history.pop(0)
             while len(history) > 1 and history[0]["role"] != "user":
                 history.pop(0)

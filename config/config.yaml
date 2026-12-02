@@ -24,8 +24,9 @@ model_backend:
   chars_per_token: 2.0                     # token estimate for the context budget (real tool results: 2.4-5.2)
   usage_request:                           # with reasoning_policy.keep_conversation: fields merged into the reasoner's
     stream_options: {include_usage: true}  # calls so that the backend reports its token counts (OpenAI: usage in the
-                                           # last chunk; the head is then counted as measured); {} sends nothing (a
-                                           # backend that rejects the option: the head keeps its character estimate)
+                                           # last chunk; the head is then counted as measured); null sends nothing (a
+                                           # profile for a backend that rejects the option: the head keeps its character
+                                           # estimate)
   too_long_error: '(?i)context (?:size|length|window)|too long'   # what a backend's refusal for length (400/413) says
                                            # (llama-server, OpenAI); with keep_conversation it is retried once, trimmed
   extra_body:                              # per-model sampling quirks, merged into each request

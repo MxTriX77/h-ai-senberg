@@ -57,7 +57,7 @@ class ModelBackendConfig(_Section):
     wait_s: NonNegativeFloat  # retry a backend that refuses connections or answers 503 this long
     context_tokens: PositiveInt | None = None  # None = llama_server.ctx_size
     chars_per_token: PositiveFloat  # token estimate for the context budget
-    usage_request: dict[str, Any] = {}  # with keep_conversation: fields merged into the reasoner's calls for usage
+    usage_request: dict[str, Any] | None = None  # with keep_conversation: merged into the reasoner's calls; null: none
     too_long_error: str  # regex: the message of a backend's refusal for length (keep_conversation retries once)
     extra_body: dict[str, Any] = {}
 
@@ -643,10 +643,10 @@ def _read_yaml(path: Path) -> dict:
 
 
 def _merge(base: dict, overlay: dict) -> dict:
-    """Overlay wins; nested sections merge key by key, other values (and an empty mapping) are replaced."""
+    """Overlay wins; nested sections merge key by key, other values are replaced."""
     out = dict(base)
     for key, value in overlay.items():
-        if isinstance(value, dict) and value and isinstance(out.get(key), dict):
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
             out[key] = _merge(out[key], value)
         else:
             out[key] = value

@@ -35,13 +35,13 @@ def estimate_tokens(messages: list[dict[str, Any]], chars_per_token: float, tool
     return math.ceil(chars / chars_per_token) + PER_MESSAGE * len(messages)
 
 
-def safe_tokens(messages: list[dict[str, Any]], chars_per_token: float, tools: list | None = None) -> int:
-    """Prompt tokens of a chat request by a count that is safe for dense text: the texts estimate_tokens counts, with
+def safe_tokens(messages: list[dict[str, Any]], chars_per_token: float) -> int:
+    """Tokens of chat messages by a count that is safe for dense text: the texts estimate_tokens counts, with
     cased letters and white space at chars_per_token and every other character (a digit, a punctuation mark, a
     symbol, a letter of an uncased script) as one token, plus the same allowance per message and per tool call (the
     template's markup around a call is in no text: on the logged calls of the 9B up to 6 tokens per call more than
     the texts of the call)."""
-    texts, calls = [json.dumps(tools, ensure_ascii=False)] if tools else [], 0
+    texts, calls = [], 0
     for m in messages:
         c = m.get("content") or ""
         texts += [c] if isinstance(c, str) else [p.get("text", "") for p in c if isinstance(p, dict)]
