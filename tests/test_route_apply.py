@@ -12,7 +12,7 @@ from haisenberg.agent import Agent
 from haisenberg.config import PROFILE_ENV, ConfigError, load_config
 from haisenberg.l1.store import L1Store
 from haisenberg.llm import estimate_tokens
-from haisenberg.router import NEEDS, REQUEST_TYPES, Route
+from haisenberg.router import NEEDS, REQUEST_TYPES, WEB_NEEDS, Route
 from haisenberg.tools import Knowledge, Sources
 from test_agent import limit_output
 from test_config import base, write, write_profile
@@ -57,14 +57,16 @@ def trace(items):
 
 def test_shipped_parts_and_chat_request(tmp_path, no_env):
     r = load_config(write(tmp_path)).routing
-    assert all(p.when in NEEDS for p in [*r.system_parts, *r.tool_parts])
-    assert [p.when for p in r.system_parts] == ["always", "calculation", "always", "audit", "calculation", "always"]
-    assert [p.when for p in r.tool_parts] == ["sources", "calculation"]
+    assert all(p.when in (*NEEDS, *WEB_NEEDS) for p in [*r.system_parts, *r.tool_parts])
+    assert [p.when for p in r.system_parts] == ["always", "calculation", "always", "audit", "calculation", "always",
+                                                "no_web", "web"]
+    assert [p.when for p in r.tool_parts] == ["sources", "web", "calculation"]
     assert r.chat_request == {"chat_template_kwargs": {"enable_thinking": False}}
-    tagged = {when: words(texts(r.system_parts, when) + texts(r.tool_parts, when)) for when in NEEDS}
+    tagged = {when: words(texts(r.system_parts, when) + texts(r.tool_parts, when)) for when in (*NEEDS, *WEB_NEEDS)}
     for when, sentences in {  # the brief's assignment
         "always": ("careful, helpful assistant", "Answer precisely.", "If you are not sure", "Never invent sources",
-                   "Follow every explicit instruction", "You have no internet access"),
+                   "Follow every explicit instruction"),
+        "no_web": ("You have no internet access",),
         "calculation": ("Use the units", "show the working", "check that they agree",
                         "Your conclusions and summary must agree", "Flag any result", "with the calculate tool"),
         "audit": ("give a clear verdict", "Let every verdict follow from its own reason", "A correction is a claim"),
@@ -76,8 +78,8 @@ def test_shipped_parts_and_chat_request(tmp_path, no_env):
 def test_the_parts_say_what_the_prompts_say(tmp_path, no_env):
     cfg = load_config(write(tmp_path))
     r, p = cfg.routing, cfg.reasoning_policy
-    assert "".join(part.text for part in r.system_parts) == p.system_prompt  # character for character
-    assert "".join(part.text for part in r.tool_parts) == p.tool_prompt
+    assert "".join(part.text for part in r.system_parts if part.when != "web") == p.system_prompt  # character for character
+    assert "".join(part.text for part in r.tool_parts if part.when != "web") == p.tool_prompt
 
 
 def test_the_shipped_cut(tmp_path, no_env):
@@ -91,8 +93,11 @@ def test_the_shipped_cut(tmp_path, no_env):
         ("always", "If you are", "data or quotes."),
         ("audit", "When the evidence", "replacement as fact."),
         ("calculation", "Before you use", "before its cause."),
-        ("always", "Follow every explicit", "how it looks."),
+        ("always", "Follow every explicit", "the requested format."),
+        ("no_web", "You have no", "how it looks."),
+        ("web", "You can search", "how it looks."),
         ("sources", "You can look", "your own knowledge."),
+        ("web", "You can look", "your own knowledge."),
         ("calculation", "Compute every number", "depends on it."),
     ]
 
@@ -189,7 +194,7 @@ async def test_everything_on_is_the_unrouted_request(cfg, fake, k, route, fallba
 async def test_a_general_knowledge_question(cfg, fake, k):
     items, bodies = await answer(agent(cfg, fake, k), fake, reply("factual", False, False))
     assert len(bodies) == 1 and "tools" not in bodies[0] and "tool_choice" not in bodies[0]  # one reasoner call
-    assert system(bodies[0]) == texts(cfg.routing.system_parts, "always")
+    assert system(bodies[0]) == texts(cfg.routing.system_parts, "always", "no_web")
     assert not any(s in system(bodies[0]) for s in ("units", "working", "verdict", "look it up", "[S1]", "calculat"))
     assert "".join(i.get("content", "") for i in items) == "OK"
 
@@ -199,7 +204,7 @@ async def test_a_science_fact(cfg, fake, k):
     _, [body] = await answer(agent(cfg, fake, k), fake, reply("factual", True, False))
     r, p = cfg.routing, cfg.reasoning_policy
     assert names(body["tools"]) == FIVE[:3]
-    assert system(body) == texts(r.system_parts, "always").rstrip() + "\n\n" + texts(r.tool_parts, "sources")
+    assert system(body) == texts(r.system_parts, "always", "no_web").rstrip() + "\n\n" + texts(r.tool_parts, "sources")
     assert "calculate tool" not in system(body) and words(p.compute_prompt) not in words(system(body))
 
 
@@ -208,7 +213,7 @@ async def test_a_calculation_outside_the_store(cfg, fake, k):
     _, [body] = await answer(agent(cfg, fake, k), fake, reply("analytic", False, True, facts=False))
     r, p = cfg.routing, cfg.reasoning_policy
     assert names(body["tools"]) == ["calculate", "compute"]
-    assert system(body) == (texts(r.system_parts, "always", "calculation").rstrip() + "\n\n"
+    assert system(body) == (texts(r.system_parts, "always", "calculation", "no_web").rstrip() + "\n\n"
                             + texts(r.tool_parts, "calculation").rstrip() + "\n" + p.compute_prompt)
     assert "[S1]" not in system(body) and "search_knowledge" not in system(body)
 
@@ -222,7 +227,7 @@ async def test_a_calculator_switched_off_takes_its_sentences(cfg, fake, built_st
     _, [body] = await answer(agent(cfg, fake, k), fake, reply("analytic", False, True))
     r, p = cfg.routing, cfg.reasoning_policy
     assert names(body["tools"]) == ["compute"]
-    assert system(body) == texts(r.system_parts, "always", "calculation").rstrip() + "\n" + p.compute_prompt
+    assert system(body) == texts(r.system_parts, "always", "calculation", "no_web").rstrip() + "\n" + p.compute_prompt
 
 
 @pytest.mark.anyio
@@ -242,7 +247,7 @@ async def test_the_tool_prompt_switched_off(cfg, fake, k):
     p.use_tool_prompt = False
     _, [body] = await answer(agent(cfg, fake, k), fake, reply("analytic", True, True))
     assert names(body["tools"]) == FIVE
-    assert system(body) == texts(r.system_parts, "always", "calculation").rstrip() + "\n" + p.compute_prompt
+    assert system(body) == texts(r.system_parts, "always", "calculation", "no_web").rstrip() + "\n" + p.compute_prompt
 
 
 @pytest.mark.anyio
@@ -271,7 +276,7 @@ async def test_a_smaller_head(cfg, fake, k):
 async def test_a_greeting(cfg, fake, k, sources, calculation):
     tb = cfg.reasoning_policy.thinking_budget
     items, [body] = await answer(agent(cfg, fake, k), fake, reply("chat", sources, calculation, facts=False))
-    assert system(body) == texts(cfg.routing.system_parts, "always")
+    assert system(body) == texts(cfg.routing.system_parts, "always", "no_web")
     assert "tools" not in body and "tool_choice" not in body and FIELD not in body
     assert body["max_tokens"] == tb.answer_tokens and body["chat_template_kwargs"] == {"enable_thinking": False}
     assert "> route: chat;" in trace(items) and "> thinking budget" not in trace(items)
@@ -328,9 +333,9 @@ async def test_a_tool_prompt_of_ones_own(cfg, fake, k, caplog):
     [warning] = warnings(caplog)
     assert "reasoning_policy.tool_prompt" in warning and "system_prompt" not in warning
     _, [science] = await answer(a, fake, reply("factual", True, False))
-    assert system(science) == texts(r.system_parts, "always").rstrip() + "\n\nLook things up first.\n"
+    assert system(science) == texts(r.system_parts, "always", "no_web").rstrip() + "\n\nLook things up first.\n"
     _, [general] = await answer(a, fake, reply("factual", False, False))
-    assert system(general) == texts(r.system_parts, "always") and "tools" not in general
+    assert system(general) == texts(r.system_parts, "always", "no_web") and "tools" not in general
 
 
 @pytest.mark.anyio

@@ -314,7 +314,8 @@ def test_tool_and_search_settings_validated(tmp_path, section, key, value, named
 
 def test_tool_texts(tmp_path):
     cfg = load_config(write(tmp_path))
-    assert set(cfg.tools) == {"search_knowledge", "lookup_compound", "lookup_constant", "calculate", "compute"}
+    assert set(cfg.tools) == {"search_knowledge", "lookup_compound", "lookup_constant", "calculate", "compute",
+                              "search_web"}
     assert set(cfg.tools["compute"].parameters) == {"operations"}
     assert set(cfg.tools["calculate"].parameters) == {"expressions"}
     assert cfg.verifier.arithmetic_rel_tol == 0.005
@@ -763,7 +764,7 @@ def test_tools_off_names_known_tools(tmp_path):
     data["reasoning_policy"]["tools_off"] = ["lookup_compund"]
     with pytest.raises(ConfigError, match=r"reasoning_policy\.tools_off: unknown tool \['lookup_compund'\]; known: "
                                           r"\['calculate', 'compute', 'lookup_compound', 'lookup_constant', "
-                                          r"'search_knowledge'\]"):
+                                          r"'search_knowledge', 'search_web'\]"):
         load_config(write(tmp_path, data))
 
 

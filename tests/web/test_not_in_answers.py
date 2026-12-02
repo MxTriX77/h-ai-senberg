@@ -1,5 +1,6 @@
-"""Nothing in the answer pipeline uses the web: no module outside haisenberg.web imports it, and answering a message
-with the shipped config asks nothing but the model backend."""
+"""The answer pipeline reaches the web only through the knowledge: no module outside haisenberg.web but tools.py
+(where the knowledge opens the plug-in) imports it, and answering a message with the shipped config asks nothing but
+the model backend."""
 
 import re
 import socket
@@ -17,7 +18,7 @@ IMPORTS_WEB = re.compile(r"^\s*(?:import\s+haisenberg\.web\b|from\s+(?:haisenber
 
 def test_no_module_outside_the_plugin_imports_it():
     package = REPO / "src" / "haisenberg"
-    files = [f for f in package.rglob("*.py") if f.relative_to(package).parts[0] != "web"]
+    files = [f for f in package.rglob("*.py") if f.relative_to(package).parts[0] != "web" and f.name != "tools.py"]
     files += list((REPO / "evals").rglob("*.py"))
     assert files and not [str(f) for f in files if IMPORTS_WEB.search(f.read_text(encoding="utf-8"))]
 
