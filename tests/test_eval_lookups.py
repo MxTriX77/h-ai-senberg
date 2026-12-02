@@ -110,8 +110,9 @@ def test_a_refused_web_search_is_no_lookup():
 
 def test_runs_and_logs_that_cannot_be_read(tmp_path, capsys):
     old = write(tmp_path / "run-old", [item_log("i1", {"A1": True})])
-    replay = write(tmp_path / "run-replay", [log("science-dev-002", offline_base="yes")
-                                             | {"stages": [call("search_knowledge", "x", 0, "research")]}])
+    replay = write(tmp_path / "run-replay", [log("science-dev-002", offline_base="yes")  # its own reason comes first
+                                             | {"stages": [call("search_knowledge", "x", 0, "research")]}],
+                   science=None)
     unset = write(tmp_path / "run-unset", [log("science-dev-001", offline_base="yes")], science=None)
     new = write(tmp_path / "run-new", [log("science-dev-001", offline_base="yes")])
     text = report([old, replay, unset, new])
@@ -129,8 +130,9 @@ def test_runs_and_logs_that_cannot_be_read(tmp_path, capsys):
     mixed = write(tmp_path / "run-b", [log("science-dev-001", offline_base="yes"), broken,
                                        item_log("i1", {"A1": True})], tools=[])
     (mixed / "items" / "zz-cut.json").write_text('{"id": "zz', encoding="utf-8")  # not JSON
+    (mixed / "items" / "zz-list.json").write_text("[1, 2]", encoding="utf-8")  # JSON, but not an object
     text = report([mixed])
-    assert ("- run-b: 1 answers; left out: 0 failed upstream, 1 without a stage log, 2 malformed; no tools offered:"
+    assert ("- run-b: 1 answers; left out: 0 failed upstream, 1 without a stage log, 3 malformed; no tools offered:"
             " every expected lookup is missed; science categories: procedure, science") in text
     assert "| run-b | all | 1 | 1 | 0 | – | 0 of 1 | 1 | 0 | 0 | 0 |" in text
 
@@ -210,6 +212,17 @@ def test_an_id_a_claims_own_re_search_found_again_is_the_verifiers(tmp_path):
     assert (lost["used"], lost["unmapped"]) == (None, True)
     text = report([write(tmp_path / "run-v", [found])])
     assert "| run-v | all | 2 | 0 of 2 | 0 | 0 of 2 | 1 of 1 | 0 | 1 | 0 of 1 |" in text
+
+
+def test_claims_judged_no_claim_keep_the_numbers_of_the_others():
+    # The trace counts 3 claims before the judge; C1 was judged no claim, so the report holds C2 and C3, without `n`.
+    trace = (TRACE.replace("Verification: 2 claims\n", "Verification: 3 claims\n- C1 judge: no_claim\n")
+             .replace("[re-search C2]", "[re-search C3]"))
+    claims = [{"outcome": "supported", "ids": ["S2"]}, {"outcome": "supported", "ids": ["S3"]}]
+    a = audit(mapped(claims, trace=trace), SCIENCE, False)
+    assert (a["used"], a["via_research"], a["supported"], a["unmapped"]) == (1, 1, 2, False)  # S3: C3's re-search
+    unexplained = audit(mapped(claims, trace=trace.replace("- C1 judge: no_claim\n", "")), SCIENCE, False)
+    assert (unexplained["used"], unexplained["unmapped"]) == (None, True)  # 3 claims, 2 in the report, none dropped
 
 
 def test_ids_out_of_order_are_not_mapped():

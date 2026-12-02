@@ -50,6 +50,7 @@ UNAPPLIED = " (route recorded, not applied)"  # a route group's suffix in a run 
 _CALL = re.compile(r"^> ([^\s(]+)\(.*\)(?:  \[re-search C(\d+)\])?$")
 _RESULT = re.compile(r"^- \[(S\d+)\] ")  # a result line of a record, with its source id
 _CLAIMS = re.compile(r"^Verification: (\d+) claims$", re.M)  # the number of claims the draft was split into
+_NO_CLAIM = re.compile(r"^- C(\d+) judge: no_claim\b", re.M)  # a claim the judge found no claim: not in the report
 SHOWN = " (shown above)"  # ends the line of a record an earlier result issued (tools.Knowledge)
 
 
@@ -127,12 +128,15 @@ def issued(log: dict[str, Any], own: list[dict[str, Any]]) -> list[set[str]] | N
 
 
 def numbers(log: dict[str, Any], claims: list[dict[str, Any]]) -> list[int] | None:
-    """The number (C<n>) of each claim of the report: its `n`; in a log written before claims carried it, its place,
-    when the trace's count of claims says none was left out of the report (claims judged no claim are); else None."""
+    """The number (C<n>) of each claim of the report: its `n`; in a log written before claims carried it, the numbers
+    1 to N of the trace's count of claims (written before the judge) without those the trace shows judged no claim
+    (the report leaves them out), when as many remain as the report has claims; else None."""
     if all("n" in c for c in claims):
         return [c["n"] for c in claims]
     split = _CLAIMS.findall(log["reasoning"])
-    return list(range(1, len(claims) + 1)) if split and int(split[-1]) == len(claims) else None
+    dropped = {int(n) for n in _NO_CLAIM.findall(log["reasoning"])}
+    nums = [n for n in range(1, int(split[-1]) + 1) if n not in dropped] if split else []
+    return nums if split and len(nums) == len(claims) else None
 
 
 def backing(log: dict[str, Any]) -> tuple[set[str], int, int] | None:
@@ -236,22 +240,37 @@ def route_group(route: dict[str, Any] | None) -> str | None:
     return "route: facts, not sources" if route["facts"] else "route: no facts"
 
 
+def _answers(log: dict[str, Any]) -> bool:
+    """Whether a log's stage log holds a model call that wrote an answer (False for one too malformed to tell)."""
+    try:
+        return any(s["stage"] in ANSWERS for s in log["stages"])
+    except (KeyError, TypeError):
+        return False
+
+
 def read_run(folder: Path) -> tuple[list[dict[str, Any]], str]:
     """The entries (see `entry`) of every answer of a run, and the run's line; no entries when the run is skipped
     (its line says why). The science categories, the tools offered and whether the route was applied are the run's
-    own (its manifest). A log that is not JSON, or lacks what the audit reads, is counted as malformed and skipped."""
+    own (its manifest). A log that is not a JSON object, or lacks what the audit reads, is counted as malformed and
+    skipped."""
     if not (folder / "items").is_dir():
         raise ValueError(f"{folder}: not a run folder (no items/)")
-    logs: list[Any] = []
+    logs: list[dict[str, Any]] = []
     bad = 0
     for path in sorted((folder / "items").glob("*.json")):
         try:
-            logs.append(json.loads(path.read_text(encoding="utf-8")))
+            log = json.loads(path.read_text(encoding="utf-8"))
         except ValueError:
+            log = None
+        if isinstance(log, dict):
+            logs.append(log)
+        else:
             bad += 1
-    staged = [r for r in logs if isinstance(r, dict) and "stages" in r]
+    staged = [r for r in logs if "stages" in r]
     if not staged:
         return [], f"- {folder.name}: no stage log, skipped"
+    if not any(_answers(r) for r in staged):
+        return [], f"- {folder.name}: its stage log holds no answer of the model (the checks replayed), skipped"
     path = folder / "manifest.json"
     man = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     science = (man.get("evals") or {}).get("science_categories")
@@ -260,18 +279,15 @@ def read_run(folder: Path) -> tuple[list[dict[str, Any]], str]:
     tools = man.get("tools") or []
     unapplied = UNAPPLIED if (man.get("layers") or {}).get("route_apply") is False else ""
     entries: list[dict[str, Any]] = []
-    failed, answered = 0, False
+    failed = 0
     for r in staged:
         try:
-            answered = answered or any(s["stage"] in ANSWERS for s in r["stages"])
             if r["error"] is not None:
                 failed += 1
             else:
                 entries.append(entry(r, set(science), SEARCH_WEB in tools, unapplied))
         except (KeyError, TypeError, AttributeError, IndexError):
             bad += 1
-    if not answered:
-        return [], f"- {folder.name}: its stage log holds no answer of the model (the checks replayed), skipped"
     left = [f"{failed} failed upstream"]
     if len(logs) > len(staged):
         left.append(f"{len(logs) - len(staged)} without a stage log")
