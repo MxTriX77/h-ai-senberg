@@ -457,6 +457,18 @@ def test_conservative_check_settings(tmp_path):
         load_config(write(tmp_path, data))
 
 
+def test_arithmetic_latex_setting(tmp_path):
+    assert load_config(write(tmp_path)).verifier.arithmetic_latex is False  # shipped off until its replay
+    for value in ("maybe", None):
+        data = base()
+        if value is None:
+            del data["verifier"]["arithmetic_latex"]
+        else:
+            data["verifier"]["arithmetic_latex"] = value
+        with pytest.raises(ConfigError, match=r"verifier\.arithmetic_latex"):
+            load_config(write(tmp_path, data))
+
+
 def test_carry_fixes_forward_setting(tmp_path):
     v = load_config(write(tmp_path)).verifier  # shipped on, answer lines and the labelled-line skip off (D-042)
     assert v.carry_fixes_forward is True and v.arithmetic_answer_lines is False and v.skip_labelled_claims is False

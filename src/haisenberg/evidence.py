@@ -185,7 +185,7 @@ def strong_word(text: str, words: list[str]) -> str | None:
 
 
 def wrong_computations(entries: list[Entry], rel_tol: float, prefixes: bool = True, strict: bool = True,
-                       max_change: float = 0.0, task: str = "") -> list[str]:
+                       max_change: float = 0.0, task: str = "", latex: bool = False) -> list[str]:
     """Drop every evidence item from a computation whose written arithmetic is all wrong, read as the draft's
     arithmetic check reads it (`162 + 240 + 36 + 12 = 350`): a slip neither establishes (R-g) nor contradicts
     (R-a) an item. An item that also writes a right computation (`the report's 3 × 150 = 350, but 3 × 150 = 450`)
@@ -196,7 +196,8 @@ def wrong_computations(entries: list[Entry], rel_tol: float, prefixes: bool = Tr
             kept = []
             for ev in getattr(e, side):
                 text = ev.get("evidence", "") if ev.get("from") == "computation" else ""
-                _, found, checked = fix_arithmetic(text, rel_tol, prefixes, task, strict, max_change) if text else ("", [], 0)
+                _, found, checked = (fix_arithmetic(text, rel_tol, prefixes, task, strict, max_change, latex=latex)
+                                     if text else ("", [], 0))
                 fixes = [f for f in found if "note" not in f]
                 if fixes and len(fixes) == checked:
                     f = fixes[0]
@@ -456,7 +457,7 @@ class Evidence:
                 yield _say(f"- still no entry for {', '.join(gone)} (not yet judged)\n")
         if (v := self.verifier).arithmetic_check and (dropped := wrong_computations(
                 entries, v.arithmetic_rel_tol, v.arithmetic_prefixes, v.arithmetic_strict_parse, v.arithmetic_max_change,
-                question if v.keep_quotes else "")):
+                question if v.keep_quotes else "", v.arithmetic_latex)):
             yield _say("".join(dropped))
         changed, ind, added = settle(entries, self.cfg.strong_words), None, []
         if self.cfg.independent:
@@ -496,7 +497,7 @@ class Evidence:
                 with stage("arithmetic", CHECK):
                     answer, fixed, _ = fix_arithmetic(answer, v.arithmetic_rel_tol, v.arithmetic_prefixes,
                                                       question if v.keep_quotes else "", v.arithmetic_strict_parse,
-                                                      v.arithmetic_max_change)
+                                                      v.arithmetic_max_change, latex=v.arithmetic_latex)
                 lines += [f"- arithmetic: {a['expression']} = {a['stated']} → {a['fixed']}\n"
                           for a in fixed if "note" not in a]
             with stage("checkers", CHECK) if v.checkers else nullcontext():
@@ -541,6 +542,6 @@ class Evidence:
                 ind.own[key(e.id)] = e
         if (v := self.verifier).arithmetic_check and (wrong := wrong_computations(
                 list(ind.own.values()), v.arithmetic_rel_tol, v.arithmetic_prefixes, v.arithmetic_strict_parse,
-                v.arithmetic_max_change, conversation if v.keep_quotes else "")):
+                v.arithmetic_max_change, conversation if v.keep_quotes else "", v.arithmetic_latex)):
             yield _say("".join(f"- independent: {line[2:]}" for line in wrong))
         settle(list(ind.own.values()), self.cfg.strong_words)

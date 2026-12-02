@@ -153,6 +153,58 @@ def _mixed_units(expression: str) -> bool:
     return len(set(bases)) < len(bases)
 
 
+_GLUED = re.compile(r"[\d)]([A-Za-z])(?![A-Za-z])")  # 3x, 13x, (2 + 3)x, 12V: one Latin letter right after a number
+_LONE = re.compile(r"[\d)]\s?([A-Za-z])(?![A-Za-z])")  # ... or after one space (5 m)
+_RESULT_UNIT = re.compile(  # a stated result with a unit right after it on its line: = 13x, = 7V, = 3.5 W
+    r"[-−]?[\d.,]*\d(?:[A-Za-zА-Яа-яЁёµμΩ°]|[ \t\xa0][A-Za-zµμΩ](?![A-Za-zА-Яа-яЁё]))")
+_UNKNOWN_BEFORE = re.compile(  # a letter as an operand before a bracket: 2^x (2 + 1/2), x (…), 2y (…); not 5 g (…)
+    r"(?:^|[-+*/(]\s*|\d)[A-Za-z]\s*$")
+
+
+def _sums(expression: str) -> list[list[str]]:
+    """The terms of every sum or difference in the expression: one list per bracket and one for the whole, each
+    term with the text of its own brackets (`(12V - 5V) * 2`: `['12V ', ' 5V']` and `['(12V  5V) * 2']`). A + or -
+    after an operator, an opening bracket or nothing is a sign, not an operator."""
+    done, levels, last = [], [[""]], ""
+    for ch in expression:
+        if ch in "+-" and (last.isalnum() or last in (")", "%", "°")):
+            levels[-1].append("")  # an operator: the next term of this bracket
+        else:
+            if ch == ")" and len(levels) > 1:
+                done.append(levels.pop())
+            for terms in levels:
+                terms[-1] += ch
+            if ch == "(":
+                levels.append([""])
+        if not ch.isspace():
+            last = ch
+    return done + levels
+
+
+def _algebra(expression: str, result_has_unit: bool) -> bool:
+    """A Latin letter right after a number (`3x`, `13x`, `(2 + 3)x`; also a one-letter unit written without its
+    space, `12V`) is an unknown, and the line is algebra the check cannot redo with numbers, unless every sum of the
+    expression has the same such letters in each term and the stated result carries a unit too (`12V - 5V = 7V`,
+    `3x + 10x = 13x`): `3x + 10x - 10 = 16`, `2x + 5 = 12`, `3x + 10x = 26` and `2 * 3x = 12` are algebra."""
+    s = re.sub(r"(?<=\d)[eE][-+]?\d+", "", expression)  # 1.6e-19: no letter
+    if not _GLUED.search(s):
+        return False
+    return not result_has_unit or any(len({frozenset(_LONE.findall(t)) for t in terms}) > 1 for terms in _sums(s))
+
+
+_LATEX_DELIMITERS = re.compile(r"\\[()\[\]]|\$")
+_LATEX_TEXT = re.compile(r"(?:\\[,;:! ]|[ \t])*\\(?:text|textrm|mathrm|mathit|mathbf|textbf)\s*\{\s*([^{}]*?)\s*\}")
+
+
+def _plain_latex(text: str) -> str:
+    """LaTeX math as the plain text the check reads (verifier.arithmetic_latex): the delimiters `\\(`, `\\)`, `\\[`,
+    `\\]` and `$` are not part of the math, `\\Omega` and `\\mu` are Ω and µ, and a unit in `\\text{…}` (`\\mathrm`,
+    `\\mathbf` …) is the unit, one space after a number (`9\\,\\text{г}`: `9 г`; `\\mu\\text{F}`: `µF`)."""
+    text = re.sub(r"\\Omega(?![A-Za-z])", "Ω", re.sub(r"\\mu(?![A-Za-z])", "µ", text))
+    text = _LATEX_TEXT.sub(lambda m: ("" if m.start() and m.string[m.start() - 1].isalpha() else " ") + m[1], text)
+    return _LATEX_DELIMITERS.sub(" ", text)
+
+
 _NUMBER_IN_UNITS = re.compile(rf"({_NUM}|\))(?:{_UNIT})")
 _LIST_MARKER = re.compile(r"[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?")  # "- ", "  * ", "> 1. ": not a sign
 
@@ -190,25 +242,34 @@ class Arithmetic:
     times_100: bool  # the left side multiplies by 100 somewhere (its value may already be a percent)
 
 
-def find_arithmetic(text: str, decimal_comma: bool = False, strict: bool = True) -> Iterator[Arithmetic]:
+def find_arithmetic(text: str, decimal_comma: bool = False, strict: bool = True,
+                    latex: bool = False) -> Iterator[Arithmetic]:
     """Every `<arithmetic> = <number>` in the text, with the computed value of the left side.
     Expressions with names other than units and functions, or that cannot be computed, are skipped, and so are
-    clock times and dates, and a step of a chain (a "result" followed by an operator, after its unit or %).
+    clock times and dates, a step of a chain (a "result" followed by an operator, after its unit or %), and algebra:
+    a letter right after a number that is an unknown, not a unit (`3x + 10x - 10 = 16`, see _algebra), or a lone
+    letter right before a bracket (`2^x (2 + 1/2) = 40`).
     With `strict`, a currency sign before a number is dropped, `a × 10ⁿ` and `10ⁿ` are one number (a left side
     that is one number is not arithmetic), and an expression is skipped when the text before it belongs to the
     math (an operator, "(", "½", "π", "half of", "million"; not Markdown emphasis) or an operand has a scale
-    suffix (1.3B, 20k, 2 million): only a whole left side is checked."""
+    suffix (1.3B, 20k, 2 million): only a whole left side is checked.
+    With `latex`, the left side is read as plain text first (_plain_latex): `\\(2 \\times 3 = 6\\)` and
+    `72 \\text{ км/ч} \\times 0{,}5 \\text{ ч} = 36` are arithmetic too."""
     for eq in _EQUALS.finditer(text):
         line_start = max(text.rfind("\n", 0, eq.start()), text.rfind("=", 0, eq.start())) + 1
         if line_start == text.rfind("\n", 0, eq.start()) + 1:  # the left side starts its line
             line_start = _LIST_MARKER.match(text, line_start).end()
         lhs = text[max(line_start, eq.start() - 200) : eq.start()]
+        if latex:
+            lhs = _plain_latex(lhs)
         if strict:  # "**" in the draft is Markdown bold (a power is "^" or a superscript); "$1,200" is 1200
             lhs = _CURRENCY.sub("", lhs.replace("**", "").replace("__", ""))
         lhs = normalize(lhs, decimal_comma)
         m = _EXPR.search(lhs)
         if not m or re.search(r"\d\s+$|[\d)]$", lhs[: m.start()]):  # "6.626 070 15 × 2", "2 (3 + 4)", "2(1)(1) + 1":
             continue  # not one reading
+        if _UNKNOWN_BEFORE.search(lhs[: m.start()]) and re.match(rf"[-+]?{_OPEN}", m.group()):  # "2^x (2 + 1/2)":
+            continue  # the bracket times an unknown
         if re.search(r"\d[:：]$", lhs[: m.start()]) and lhs[m.start()].isdigit():  # "10:50 - 1 hour": minutes of a
             continue  # clock time, not a number ("A2: (1000 − 800) / 800" is still checked)
         expression = m.group().strip()
@@ -233,6 +294,8 @@ def find_arithmetic(text: str, decimal_comma: bool = False, strict: bool = True)
             continue  # "= 377{,}1" (LaTeX decimal comma: not read as one number here)
         if _NEXT_OP.match(text, at + number_end) and not _SCI_AFTER.match(text, at + number_end):
             continue  # "= 2 × 3", "= 0.0500 L × 1.50": the right side is an expression, not a result
+        if _algebra(expression, bool(_RESULT_UNIT.match(text, at))):
+            continue  # "3x + 10x - 10 = 16": x is an unknown, not a unit
         as_percent = bool(_AS_PERCENT.search(expression))
         core = _AS_PERCENT.sub("", expression) if as_percent else expression
         try:

@@ -426,7 +426,8 @@ def _result_units(tail: str) -> str:
 
 
 def fix_arithmetic(draft: str, rel_tol: float, prefixes: bool = True, task: str = "", strict: bool = True,
-                   max_change: float = 0.0, read: dict[int, bool] | None = None) -> tuple[str, list[dict[str, str]], int]:
+                   max_change: float = 0.0, read: dict[int, bool] | None = None,
+                   latex: bool = False) -> tuple[str, list[dict[str, str]], int]:
     """(the draft with every wrong `expression = result` fixed in place, the fixes, how many were checked).
     `read` gets, by where its result starts in the draft as given, whether each checked expression gives the result
     written there.
@@ -440,12 +441,13 @@ def fix_arithmetic(draft: str, rel_tol: float, prefixes: bool = True, task: str 
     With `strict`, only whole left sides are read (calc.find_arithmetic) and a wrong result that is a unit
     conversion (calc.converted) is left as written. With `max_change`, a fix that changes the stated number by
     that factor or more, flips its sign or goes to or from zero (at the stated precision), and a division whose
-    stated result is the reciprocal of its value, are not applied either and listed with a `note`."""
+    stated result is the reciprocal of its value, are not applied either and listed with a `note`. With `latex`,
+    arithmetic inside LaTeX delimiters and with units in `\\text{…}` is read too (calc.find_arithmetic)."""
     decimal_comma = bool(re.search("[А-Яа-яЁё]", draft))  # Russian text: every comma between digits
     fixes, checked = [], 0
-    in_task = _written_results(task, decimal_comma, strict) if task else set()
+    in_task = _written_results(task, decimal_comma, strict, latex) if task else set()
     mask = quoted(draft, task) if task else []
-    for a in find_arithmetic(draft, decimal_comma, strict):
+    for a in find_arithmetic(draft, decimal_comma, strict, latex):
         window = _decimal_points(draft[a.result_at : a.result_at + 80], decimal_comma)
         numbers = read_numbers(window)
         if not numbers or numbers[0].start != 0:
@@ -492,10 +494,10 @@ def fix_arithmetic(draft: str, rel_tol: float, prefixes: bool = True, task: str 
     return draft, fixes, checked
 
 
-def _written_results(text: str, decimal_comma: bool, strict: bool) -> set[tuple[str, float]]:
+def _written_results(text: str, decimal_comma: bool, strict: bool, latex: bool = False) -> set[tuple[str, float]]:
     """(expression, stated result) of every `expression = result` written in the text."""
     out = set()
-    for a in find_arithmetic(text, decimal_comma, strict):
+    for a in find_arithmetic(text, decimal_comma, strict, latex):
         numbers = read_numbers(_decimal_points(text[a.result_at : a.result_at + 80], decimal_comma))
         if numbers and numbers[0].start == 0:
             out.add((a.expression, numbers[0].value))
@@ -544,7 +546,7 @@ def _unit_at(text: str, end: int) -> str:
 
 
 def carry_forward(draft: str, fixes: list[dict[str, str]], request: str, task: str = "",
-                  strict: bool = True) -> tuple[str, list[str]]:
+                  strict: bool = True, latex: bool = False) -> tuple[str, list[str]]:
     """(the draft with the old value of each applied arithmetic fix replaced by the fixed one wherever the draft
     writes it again after the fixed computation, the trace lines). An occurrence is replaced when it is the same
     written number (see _number_spans), a % sign is after both or neither, it has the fixed result's unit word (a
@@ -555,7 +557,7 @@ def carry_forward(draft: str, fixes: list[dict[str, str]], request: str, task: s
     old value the request writes (it may be given data), an old value fixed to two values, or one that another
     computation of the draft also gives (within rounding). Sets `carried` (the occurrences replaced) on every fix."""
     comma = bool(re.search("[А-Яа-яЁё]", draft))
-    found = list(find_arithmetic(draft, comma, strict))
+    found = list(find_arithmetic(draft, comma, strict, latex))
     results, mask = {a.result_at for a in found}, quoted(draft, task) if task else []
     ways: dict[str, set[str]] = {}
     for f in fixes:
@@ -1316,17 +1318,19 @@ class Verifier:
         task = question if self.cfg.keep_quotes else ""
         args = (self.cfg.arithmetic_rel_tol, self.cfg.arithmetic_prefixes, task, self.cfg.arithmetic_strict_parse,
                 self.cfg.arithmetic_max_change)
+        latex = self.cfg.arithmetic_latex
         if self.cfg.arithmetic_check:
             with stage("arithmetic", CHECK):
-                draft, arithmetic, checked = fix_arithmetic(draft, *args)
+                draft, arithmetic, checked = fix_arithmetic(draft, *args, latex=latex)
         kept = [a for a in arithmetic if "note" in a]  # quoted from the task: only in the trace
         arithmetic = [a for a in arithmetic if "note" not in a]
         first = len(arithmetic)
         if self.cfg.carry_fixes_forward and arithmetic:
             with stage("carry_forward", CHECK):
-                draft, carried = carry_forward(draft, arithmetic, question, task, self.cfg.arithmetic_strict_parse)
+                draft, carried = carry_forward(draft, arithmetic, question, task, self.cfg.arithmetic_strict_parse,
+                                               latex)
                 if any(a["carried"] for a in arithmetic):  # once more: a later computation may have used an old value
-                    draft, again, _ = fix_arithmetic(draft, *args)
+                    draft, again, _ = fix_arithmetic(draft, *args, latex=latex)
                     arithmetic += [a for a in again if "note" not in a]
                     kept += [a for a in again if "note" in a and a not in kept]
         if self.cfg.arithmetic_answer_lines and arithmetic:
@@ -1417,7 +1421,7 @@ class Verifier:
             if strict:  # the expressions the arithmetic check reads in this draft, recomputed
                 fix_arithmetic(draft, self.cfg.arithmetic_rel_tol, self.cfg.arithmetic_prefixes,
                                question if self.cfg.keep_quotes else "", self.cfg.arithmetic_strict_parse,
-                               self.cfg.arithmetic_max_change, read)
+                               self.cfg.arithmetic_max_change, read, self.cfg.arithmetic_latex)
             held: list[tuple[str, list[float]]] | None = None  # the numbers of each source, read when first needed
             mask = quoted(draft, question) if self.cfg.keep_quotes else []
             for c in claims:

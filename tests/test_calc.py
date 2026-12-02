@@ -213,6 +213,49 @@ def test_whole_left_sides_read(text, expression, value):
     assert (a.expression, a.plain) == (expression, pytest.approx(value))
 
 
+# Algebra: a letter right after a number is an unknown, not a unit (base-suite-s7 math-dev-006 and -024 were "fixed").
+@pytest.mark.parametrize("text", [
+    "3. Simplify: 3x + 10x - 10 = 16 → 13x = 26 → **x = 2**",  # recorded: "fixed" to 3
+    r"$2^x \left(2 + \frac{1}{2}\right) = 40$",  # recorded: "fixed" to 2
+    "2^x (2 + 1/2) = 40", "x (2 + 3) = 10", "2y (3 + 1) = 8",  # a letter as a factor right before the bracket
+    "3x + 10x - 10 = 16", "13x - 10 = 16", "2x + 5 = 12", "y = 3x + 2 = 8",  # a bare term beside the letter
+    "3x + 10x = 26", "2 × 3x = 12", "2x^2 + 3x = 14", "(2 + 3)x = 15",  # the result carries no unit
+    "2x + 4 = 6x",  # a unit after the result, but not in every term
+    "2x = 10", "x + 5 = 12", "3a + 2b = 7", "y = 3x + 2", "n = 4",
+])
+def test_algebra_not_found(text):
+    assert found(text) == []
+
+
+@pytest.mark.parametrize("text, expression, value", [
+    ("3x + 10x = 13x", "3x + 10x", 13),  # like terms: the letter in every term and after the result
+    ("12V - 5V = 7V", "12V - 5V", 7),  # one-letter units written without a space
+    ("12V - 5V = 7 V", "12V - 5V", 7),
+    ("5 m + 3 m = 9 m", "5 m + 3 m", 8),  # units with a space: as before
+    ("T = 25 °C + 273.15 = 298.15 K", "25 °C + 273.15", 298.15),
+    ("This gives a (2 + 3) × 4 = 20 cm frame", "(2 + 3) * 4", 20),  # an article before the bracket, not a factor
+])
+def test_letters_that_are_not_unknowns_still_read(text, expression, value):
+    (a,) = find_arithmetic(text)
+    assert (a.expression, a.plain) == (expression, pytest.approx(value))
+
+
+# LaTeX (verifier.arithmetic_latex): delimiters are not math, a unit in \text{…} is a unit.
+@pytest.mark.parametrize("text, expression, value", [
+    (r"\(2 \times 3 = 6\)", "2 * 3", 6),
+    (r"\(\frac{12}{4} = 3\)", "((12)/(4))", 3),
+    (r"\( 3 \cdot 4 = 12 \)", "3 * 4", 12),
+    (r"\[ \left( 2 + 3 \right) \times 4 = 20 \]", "( 2 + 3 ) * 4", 20),
+    ("\\[\n72 \\text{ км/ч} \\times 0{,}5 \\text{ ч} = 36 \\text{ км}\n\\]", "72 км/ч * 0.5 ч", 36),
+    (r"\(R = \frac{9\,\text{V}}{0.02\,\text{A}} = 450\,\Omega\)", "((9 V)/(0.02 A))", 450),
+])
+def test_latex_read_with_the_switch(text, expression, value):
+    comma = "км" in text
+    (a,) = find_arithmetic(text, decimal_comma=comma, latex=True)
+    assert (a.expression, a.plain) == (expression, pytest.approx(value))
+    assert found(text, decimal_comma=comma) == []  # off: as before
+
+
 def test_cut_off_left_side_read_when_not_strict():
     (a,) = find_arithmetic("KE = ½ · 800 kg · (20.0 m/s)² = 160,000 J", strict=False)
     assert a.plain == pytest.approx(320000)

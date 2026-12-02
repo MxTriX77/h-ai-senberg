@@ -1888,6 +1888,33 @@ def test_hours_and_labelled_lines_still_checked(draft, expected):
     assert fix_arithmetic(draft, 0.005)[0] == expected
 
 
+@pytest.mark.parametrize("draft", [  # recorded drafts (base-suite-s7 math-dev-006 and -024): "fixed" to 3 and 2
+    "2. Substitute into the first equation: 3x + 2(5x - 5) = 16\n3. Simplify: 3x + 10x - 10 = 16 → 13x = 26 → **x = 2**",
+    "**Шаг 3:** Вынесем $2^x$ за скобки:\n$2^x \\left(2 + \\frac{1}{2}\\right) = 40$\n$2^x \\cdot \\frac{5}{2} = 40$",
+    # equations: a letter right after a number is an unknown, not a unit
+    "3x + 10x - 10 = 16", "13x - 10 = 16", "2x + 5 = 12", "y = 3x + 2 = 8", "3x + 10x = 26", "2 × 3x = 12",
+    "5x - 3 = 2x + 9", "2x + 4 = 8x", "2x^2 + 3x - 5 = 0", "(2 + 3)x = 15", "2^x (2 + 1/2) = 40", "x (2 + 3) = 10",
+    "2x = 10", "x + 5 = 12", "3a + 2b = 7", "y = 3x + 2", "n = 4",
+])
+def test_algebra_left_alone(draft):
+    for latex in (False, True):
+        fixed, fixes, checked = fix_arithmetic(draft, 0.005, latex=latex)
+        assert fixed == draft and fixes == [] and checked == 0
+
+
+@pytest.mark.parametrize("draft, expected", [
+    ("5 m + 3 m = 9 m", "5 m + 3 m = 8 m"),
+    ("2.5 kg × 4 = 12 kg", "2.5 kg × 4 = 10 kg"),
+    ("120 km / 2 h = 50 km/h", "120 km / 2 h = 60 km/h"),
+    ("3 × 150 = 350", "3 × 150 = 450"),
+    ("T = 25 °C + 273.15 = 289.15 K", "T = 25 °C + 273.15 = 298.15 K"),  # a bare number beside a spaced unit
+    ("12V - 5V = 6 V", "12V - 5V = 7 V"),  # a one-letter unit without its space, in every term and after the result
+])
+def test_units_still_fixed_beside_the_algebra_guard(draft, expected):
+    for latex in (False, True):
+        assert fix_arithmetic(draft, 0.005, latex=latex)[0] == expected
+
+
 @pytest.mark.parametrize("draft, expected", [
     ("m = 0.0500 × 56.08 = 3.80 g.\n\nA1: 3.80 g", "m = 0.0500 × 56.08 = 2.80 g.\n\nA1: 2.80 g"),
     ("m = 0.0500 × 56.08 = 3.80 g.\n- **A1:** 3.80 g of CaO", "m = 0.0500 × 56.08 = 2.80 g.\n- **A1:** 2.80 g of CaO"),
@@ -2032,6 +2059,60 @@ def test_whole_left_sides_still_fixed(draft, expected):
 def test_strict_parse_switched_off():
     fixed, (fix,), _ = fix_arithmetic("ratio = 6.4 × 10⁷ ÷ 2.0 × 10⁶ = 32", 0.005, strict=False)
     assert fix["fixed"] == "3.200 × 10^13" and fixed.endswith("= 3.200 × 10^13")
+
+
+# verifier.arithmetic_latex: arithmetic inside \( \) or \[ \], and with units in \text{…}.
+@pytest.mark.parametrize("draft, expected", [
+    (r"It is \(2 \times 3 = 7\).", r"It is \(2 \times 3 = 6\)."),
+    (r"\(\frac{12}{4} = 4\)", r"\(\frac{12}{4} = 3\)"),
+    (r"\( 3 \cdot 4 = 13 \)", r"\( 3 \cdot 4 = 12 \)"),
+    (r"\[ \left( 2 + 3 \right) \times 4 = 25 \]", r"\[ \left( 2 + 3 \right) \times 4 = 20 \]"),
+    ("- \\(72 + 90 = 152\\)", "- \\(72 + 90 = 162\\)"),
+    (r"\(70 \times 0{,}80 = 58\)", r"\(70 \times 0{,}80 = 56\)"),
+    (r"$5\,\text{m} + 3\,\text{m} = 9\,\text{m}$", r"$5\,\text{m} + 3\,\text{m} = 8\,\text{m}$"),
+    (r"\(C = 10\,\mu\text{F} \times 2 = 30\,\mu\text{F}\)", r"\(C = 10\,\mu\text{F} \times 2 = 20\,\mu\text{F}\)"),
+    ("Путь: \\[\n72 \\text{ км/ч} \\times 0{,}5 \\text{ ч} = 26 \\text{ км}\n\\]",
+     "Путь: \\[\n72 \\text{ км/ч} \\times 0{,}5 \\text{ ч} = 36 \\text{ км}\n\\]"),
+])
+def test_latex_read_with_the_switch(draft, expected):
+    assert fix_arithmetic(draft, 0.005, latex=True)[0] == expected
+    fixed, fixes, checked = fix_arithmetic(draft, 0.005)  # off: not read, as before
+    assert fixed == draft and fixes == [] and checked == 0
+
+
+@pytest.mark.parametrize("draft, expected", [  # read already without the switch
+    (r"$\frac{12}{4} = 4$", r"$\frac{12}{4} = 3$"),
+    (r"$2 \times 3 = 7$", r"$2 \times 3 = 6$"),
+    (r"$\left( 2 + 3 \right) \times 4 = 25$", r"$\left( 2 + 3 \right) \times 4 = 20$"),
+])
+def test_latex_in_dollars_read_either_way(draft, expected):
+    for latex in (False, True):
+        assert fix_arithmetic(draft, 0.005, latex=latex)[0] == expected
+
+
+@pytest.mark.parametrize("draft", [
+    r"\(100 - 30 = 70\%\)",
+    r"\(x = \frac{7 + 13}{4} = \frac{20}{4} = 5\)",
+    r"\( t = 9/12 = 0.75 \)",
+    r"\(R = \frac{9\,\text{V}}{0.02\,\text{A}} = 450\,\Omega\)",
+    r"\(\frac{405 \text{ км}}{162 \text{ км/ч}} = 2,5 \text{ ч}\)",
+    r"\(2x^2 - 7x - 15 = 0\)",
+])
+def test_right_latex_left_alone(draft):
+    for latex in (False, True):
+        fixed, fixes, _ = fix_arithmetic(draft, 0.005, latex=latex)
+        assert fixed == draft and fixes == []
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_latex_arithmetic_switch(cfg, fake, knowledge, on):
+    assert cfg.verifier.arithmetic_latex is False  # shipped off until its replay on recorded drafts
+    cfg.verifier.arithmetic_latex = on
+    fake.chunks = [content("C1: not_said")]
+    fake.scripts = [[content(r"It is \(2 \times 3 = 7\).")]]
+    with TestClient(create_app(cfg, fake.client(cfg.model_backend), knowledge)) as c:
+        r = chat(c)
+    assert answer(r) == (r"It is \(2 \times 3 = 6\)." if on else r"It is \(2 \times 3 = 7\).")
 
 
 @pytest.mark.parametrize("draft, would_be", [

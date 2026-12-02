@@ -285,6 +285,7 @@ class VerifierConfig(_Section):
     arithmetic_answer_lines: bool  # an answer line stating exactly a fixed wrong c gets the fixed value too
     carry_fixes_forward: bool  # a fixed c's old value written later gets the fixed value, then one more check
     arithmetic_strict_parse: bool  # a × 10ⁿ is one number, only whole left sides, unit conversions skipped
+    arithmetic_latex: bool  # arithmetic inside LaTeX delimiters \( \) \[ \] and with \text{…} units is read too
     arithmetic_max_change: NonNegativeFloat  # a fix changing c by this factor or more, or its sign, is only reported
     skip_derived_claims: bool  # computations and labelled answer/verdict lines are never judged
     skip_labelled_claims: bool  # with skip_derived_claims: labelled lines too (false: only computations)

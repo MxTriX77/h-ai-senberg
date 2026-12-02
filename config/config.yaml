@@ -257,6 +257,12 @@ verifier:                                  # claim checks on the draft; on/off: 
                                            # it (an operator, "(", ½, π, "half of", "million") or a scale suffix (1.3B, 20k)
                                            # is skipped, and so is a wrong c that is a unit conversion (bits → GB, m → cm);
                                            # false: as before
+  arithmetic_latex: false                  # true: arithmetic written in LaTeX is read too: the delimiters \( \) \[ \] and $
+                                           # are not part of it, a unit in \text{…} (\mathrm, \mathbf) is a unit, \Omega and
+                                           # \mu are Ω and µ (\(70 \times 0{,}80 = 56\), 72 \text{ км/ч} \times 0{,}5 \text{ ч}
+                                           # = 36 are read and fixed when wrong); false: as before (\frac, \times, \cdot and
+                                           # \left( are read either way, inside $…$ too). Not yet replayed on recorded drafts:
+                                           # off until that replay
   arithmetic_max_change: 100               # a fix that changes c by this factor or more, flips its sign or goes to or from 0
                                            # (at c's precision), and a division whose c is the reciprocal of its value, is not
                                            # applied, only listed in the reasoning; 0 = no limit (every fix applied)
