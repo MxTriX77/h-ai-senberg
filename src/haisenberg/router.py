@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from .config import Config
+from .config import Config, ConfigError
 from .evidence import text_of
 from .llm import LLMClient, UpstreamError, estimate_tokens
 from .tools import CALC_TOOLS, SEARCH, Knowledge
@@ -79,7 +79,7 @@ def read_route(reply: str) -> tuple[Route | None, str]:
     start, end = reply.find("{"), reply.rfind("}")
     try:
         data = json.loads(reply[start : end + 1]) if 0 <= start < end else None
-    except json.JSONDecodeError:
+    except ValueError:  # not JSON, or a number the parser refuses (thousands of digits)
         return None, "not valid JSON"
     if not isinstance(data, dict):
         return None, "no JSON object"
@@ -102,10 +102,12 @@ def sources(cfg: Config, knowledge: Knowledge) -> str:
     """`{sources}` of the router prompt: one line per knowledge tool the store has, offered to the model or not, in
     the order the tools are generated (routing.source_line, tools.<name>.description and, for the text search,
     routing.source_domains with the store's domains); routing.none when the store offers no knowledge."""
-    r = cfg.routing
-    lines = [_fill(r.source_line, description=cfg.tools[name].description, name=name,
-                   domains=_fill(r.source_domains, domains=", ".join(knowledge.domains)) if name == SEARCH else "")
-             for name, _ in knowledge.stored]
+    r, lines = cfg.routing, []
+    for name, _ in knowledge.stored:
+        if (text := cfg.tools.get(name)) is None:  # possible for a tool in reasoning_policy.tools_off
+            raise ConfigError(f"tools.{name}: the store offers this tool but the config has no text for it")
+        domains = _fill(r.source_domains, domains=", ".join(knowledge.domains)) if name == SEARCH else ""
+        lines.append(_fill(r.source_line, description=text.description, name=name, domains=domains))
     return "\n".join(lines) or r.none
 
 
@@ -141,15 +143,19 @@ class Router:
 
     async def route(self, history: list[dict[str, Any]]) -> Route:
         """The route of the last user message: the router's reply read as a route, else the configured fallback with
-        the reason. Never raises for a failed call: the answer goes on as without routing."""
-        messages = self.messages(history)
+        the reason. Never raises for a conversation it cannot read or a failed call: the answer goes on as without
+        routing."""
+        try:
+            messages = self.messages(history)
+        except (ValueError, TypeError) as e:  # e.g. a content part whose text is not text
+            return self.fallback(f"unreadable conversation: {e}")
         room = self.context - (self.cfg.request.get("max_tokens") or self.max_tokens)
         if estimate_tokens(messages, self.chars_per_token) > room:
             return self.fallback(TOO_LONG)
         try:
             reply = await complete(self.llm, messages, self.cfg.request, STAGE)
-        except (UpstreamError, httpx.HTTPError) as e:
+        except (UpstreamError, httpx.HTTPError, ValueError, TypeError) as e:  # also a malformed stream line
             log.error("router call failed: %s", e)
             return self.fallback(f"{FAILED} {e}")
-        route, why = read_route(reply)
+        route, why = read_route(reply)  # never raises: an unparsable reply is a reason
         return route or self.fallback(why)
