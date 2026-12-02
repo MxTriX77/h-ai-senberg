@@ -21,7 +21,7 @@ from haisenberg.l1.store import L1Store
 from haisenberg.llm import PER_MESSAGE, UpstreamError, estimate_tokens, safe_prefix, safe_tokens
 from haisenberg.server import create_app
 from haisenberg.tools import Knowledge
-from test_agent import limit_output, lookup_round
+from test_agent import LONG_TASK, limit_output, lookup_round
 from test_config import base, write, write_profile
 from test_eval_layers import ENV, TURNS
 from test_route_apply import FIVE, names
@@ -81,10 +81,11 @@ def one(text, role="user"):
     return [{"role": role, "content": text}]
 
 
-def test_letters_and_spaces_count_as_today():
-    for text in ("Hello world", "Why does that happen", "Привет мир", "Ἀθῆναι καὶ Σπάρτη", "Straße\tÉcole\n"):
+def test_lowercase_letters_and_spaces_count_as_today():
+    for text in ("hello world", "why does that happen", "привет мир", "αθήναι και σπάρτη", "straße\técole\n",
+                 "նատրիում"):
         assert safe_tokens(one(text), 2.0) == estimate_tokens(one(text), 2.0), text
-    assert safe_tokens(one("Hello world"), 2.0) == 6 + PER_MESSAGE  # 11 characters at 2.0
+    assert safe_tokens(one("hello world"), 2.0) == 6 + PER_MESSAGE  # 11 characters at 2.0
 
 
 def test_digits_count_as_tokens():
@@ -92,17 +93,27 @@ def test_digits_count_as_tokens():
     assert estimate_tokens(one("7" * 3000, "assistant"), 2.0) == 1500 + PER_MESSAGE
 
 
+@pytest.mark.parametrize("char, size", [("😀", 4), ("𝑥", 4), ("A", 1), ("Ж", 2), ("水", 3), ("7", 1), (".", 1), ("×", 2),
+                                        ("ｆ", 3), ("ᴀ", 3), ("ა", 3)],
+                         ids=["emoji", "mathematical italic (lowercase)", "capital Latin", "capital Cyrillic", "Chinese",
+                              "digit", "mark", "multiplication sign", "fullwidth lowercase", "small capital",
+                              "Georgian (lowercase of 3 bytes)"])
+def test_every_other_character_counts_its_bytes(char, size):
+    assert len(char.encode("utf-8")) == size
+    assert safe_tokens(one(char * 1000), 2.0) == 1000 * size + PER_MESSAGE  # e.g. 1,000 emoji: 4,000 tokens
+
+
 def test_mixed_text():
-    # M a s s g m o l and two spaces at 2.0 = 5; the 9 digits and marks one each
-    assert safe_tokens(one("Mass: 194.19 g/mol."), 2.0) == 5 + 9 + PER_MESSAGE
-    # H O C K and four spaces (one of them narrow) at 2.0 = 4; subscript, ×, 1, 0, superscript, ° one each
-    assert safe_tokens(one("H₂O × 10³ °C K"), 2.0) == 4 + 6 + PER_MESSAGE
+    # a s s g m o l and two spaces at 2.0 = 5; the capital, the 9 digits and marks one byte each
+    assert safe_tokens(one("Mass: 194.19 g/mol."), 2.0) == 5 + 10 + PER_MESSAGE
+    # four spaces (one of them narrow) at 2.0 = 2; H O 1 0 C K one byte each, the subscript 3, ×, ³ and ° 2 each
+    assert safe_tokens(one("H₂O × 10³ °C\u202fK"), 2.0) == 2 + 6 + 3 + 6 + PER_MESSAGE
     assert safe_tokens(one("ab", "user") + one("12", "assistant"), 2.0) == 1 + 2 + 2 * PER_MESSAGE
 
 
-def test_an_uncased_script_counts_each_letter():
-    assert safe_tokens(one("水是由氢和氧组成"), 2.0) == 8 + PER_MESSAGE  # Chinese: 8 letters without case
-    assert safe_tokens(one("مرحبا بالعالم"), 2.0) == 12 + 1 + PER_MESSAGE  # Arabic: 12 letters; the space at 2.0
+def test_an_uncased_script_counts_its_bytes():
+    assert safe_tokens(one("水是由氢和氧组成"), 2.0) == 24 + PER_MESSAGE  # Chinese: 8 letters of 3 bytes
+    assert safe_tokens(one("مرحبا بالعالم"), 2.0) == 24 + 1 + PER_MESSAGE  # Arabic: 12 letters of 2 bytes; the space
 
 
 def test_tool_calls_and_content_parts():
@@ -128,6 +139,7 @@ def test_the_longest_start_that_fits():
         one_more = text[:len(start) + 1]
         assert safe_tokens(one(start), 2.0) - PER_MESSAGE <= tokens < safe_tokens(one(one_more), 2.0) - PER_MESSAGE
     assert len(safe_prefix(text, 999, 2.0)) < 2 * 999  # today's cut (tokens x chars_per_token characters) keeps more
+    assert safe_prefix("ÄÄÄ", 5, 2.0) == "ÄÄ" and safe_prefix("😀😀", 7, 2.0) == "😀"  # bytes: 2 and 4 each
 
 
 # --- the loop: fixtures and helpers ------------------------------------------------------------------
@@ -193,7 +205,7 @@ def refuse(fake, *answers):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("request_type, sources, calculation, share", [
-    ("factual", True, False, (1, 2)), ("analytic", False, True, (7, 8)), ("factual", False, False, (1, 1))],
+    ("factual", True, False, (1, 2)), ("analytic", False, True, (3, 5)), ("factual", False, False, (3, 5))],
     ids=["a knowledge tool", "calculator tools only", "no tool"])
 async def test_the_reserve_follows_the_tools_offered(cfg, fake, k, request_type, sources, calculation, share):
     cfg.routing.enabled = cfg.routing.apply = True
@@ -234,14 +246,15 @@ def test_trimming_counts_each_message_once(cfg, fake, k, monkeypatch, strict):
 
 @pytest.mark.anyio
 async def test_a_digit_dense_history_is_counted_by_the_safe_rule(cfg, fake, built_store):
-    cfg.reasoning_policy.keep_conversation, cfg.reasoning_policy.max_search_depth = True, 0  # no tool: all the budget
+    cfg.reasoning_policy.keep_conversation, cfg.reasoning_policy.max_search_depth = True, 0  # no tool: three fifths
     limit_output(cfg)
     k = Knowledge(L1Store(built_store), cfg)
     digits, letters = ({"role": "assistant", "content": c * 3000} for c in ("7", "x"))
-    assert agent(cfg, fake, k)._estimate([digits], []) == 3000 + PER_MESSAGE  # not 1,500
+    assert agent(cfg, fake, k)._estimate([digits], []) == 3000 + PER_MESSAGE + PER_MESSAGE  # not 1,500; the request
     question, follow_up = {"role": "user", "content": "List the sevens."}, {"role": "user", "content": "Why so many?"}
     system = {"role": "system", "content": cfg.reasoning_policy.system_prompt}
-    cfg.llama_server.ctx_size = 1000 + agent(cfg, fake, k)._estimate([system, question, letters, follow_up], [])
+    fits = agent(cfg, fake, k)._estimate([system, question, letters, follow_up], [])
+    cfg.llama_server.ctx_size = 1000 + -(-fits * 5 // 3)  # three fifths of the budget hold the letters
     a = agent(cfg, fake, k)
     _, [body] = await answer(a, fake, [question, letters, follow_up])
     assert body["messages"] == [system, question, letters, follow_up]
@@ -267,7 +280,7 @@ async def test_a_tool_result_is_cut_by_the_safe_count(cfg, fake, k, monkeypatch)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("reported", [None, 1500], ids=["no usage", "usage reported"])
+@pytest.mark.parametrize("reported", [None, 2200], ids=["no usage", "usage reported"])
 async def test_worst_case_tool_rounds_stay_within_context(cfg, fake, k, monkeypatch, reported):
     limit_output(cfg)
     cfg.llama_server.ctx_size = 1000 + 9000
@@ -279,6 +292,7 @@ async def test_worst_case_tool_rounds_stay_within_context(cfg, fake, k, monkeypa
     a = agent(cfg, fake, k)
     items, bodies = await answer(a, fake, [*turns(8), Q], [two_calls, [content("answer")]])
     assert said(items) == "answer" and len(bodies) == 2 and bodies[1]["tool_choice"] == "none"
+    assert bool(a.heads) == bool(reported)
     assert all(a._estimate(b["messages"], k.tools) + b["max_tokens"] <= cfg.context_tokens for b in bodies)
     results = [m["content"] for m in bodies[1]["messages"] if m["role"] == "tool"]
     assert len(results) == 2 and all(r.endswith(CUT_NOTE) for r in results)
@@ -308,15 +322,17 @@ async def test_the_head_is_learned(cfg, fake, k):
     _, [body] = await answer(a, fake, [Q], [[content("OK"), usage(2200)]])
     system = body["messages"][0]
     assert estimate_tokens([system], CPT, k.tools) > 2200  # its character estimate (today's rule)
-    assert a._estimate([system], k.tools) == 2200 and a._estimate([system, Q], k.tools) == 2200 + safe_tokens([Q], CPT)
+    request = PER_MESSAGE  # the template's prompt for the reply, once per request
+    assert a._estimate([system], k.tools) == 2200 + request
+    assert a._estimate([system, Q], k.tools) == 2200 + request + safe_tokens([Q], CPT)
     await answer(a, fake, [*turns(2), Q], [[content("OK"), usage(5000)]])  # a larger prompt does not raise it
-    assert a._estimate([system], k.tools) == 2200
+    assert a._estimate([system], k.tools) == 2200 + request
     await answer(a, fake, [Q], [[content("OK"), usage(2150)]])
-    assert a._estimate([system], k.tools) == 2150
+    assert a._estimate([system], k.tools) == 2150 + request
     calc = [t for t in k.tools if t["function"]["name"] in ("calculate", "compute")]
-    assert a._estimate([system], calc) == estimate_tokens([system], CPT, calc)  # another tool set: another head
+    assert a._estimate([system], calc) == estimate_tokens([system], CPT, calc) + request  # another tool set
     other = {"role": "system", "content": "Be brief."}
-    assert a._estimate([other], k.tools) == estimate_tokens([other], CPT, k.tools)  # another system message too
+    assert a._estimate([other], k.tools) == estimate_tokens([other], CPT, k.tools) + request  # another system text
 
 
 @pytest.mark.anyio
@@ -324,14 +340,14 @@ async def test_each_head_learns_from_its_own_requests(cfg, fake, k):
     cfg.reasoning_policy.max_search_depth = 1  # a lookup round, then a round of the calculator alone, then none
     calc_round = [tool_call("calculate", '{"expressions": ["2*3"]}', call_id="k1"), finish("tool_calls")]
     a = agent(cfg, fake, k)
-    _, bodies = await answer(a, fake, [Q], [[*lookup_round(), usage(1200)], [*calc_round, usage(900)],
+    _, bodies = await answer(a, fake, [Q], [[*lookup_round(), usage(1500)], [*calc_round, usage(1100)],
                                             [content("6"), usage(10)]])
     calc = ["calculate", "compute"]
     assert [names(b["tools"]) for b in bodies] == [FIVE, calc, calc]
     assert "tool_choice" not in bodies[1] and bodies[2]["tool_choice"] == "none"
     system, calc_tools = bodies[0]["messages"][0], [t for t in k.tools if t["function"]["name"] in calc]
-    assert a._estimate([system], k.tools) == 1200
-    assert a._estimate([system], calc_tools) == 900  # not 10: a request with tool_choice "none" teaches nothing
+    assert a._estimate([system], k.tools) == 1500 + PER_MESSAGE
+    assert a._estimate([system], calc_tools) == 1100 + PER_MESSAGE  # not 10: tool_choice "none" teaches nothing
 
 
 @pytest.mark.anyio
@@ -340,7 +356,17 @@ async def test_a_backend_without_usage(cfg, fake, k):
     items, [body] = await answer(a, fake, [Q])
     system = body["messages"][0]
     assert said(items) == "OK" and a.heads == {}
-    assert a._estimate([system], k.tools) == estimate_tokens([system], CPT, k.tools)  # today's estimate stays
+    assert a._estimate([system], k.tools) == estimate_tokens([system], CPT, k.tools) + PER_MESSAGE  # today's stays
+
+
+@pytest.mark.anyio
+async def test_a_report_that_cannot_be_the_whole_prompt(cfg, fake, k):
+    a = agent(cfg, fake, k)
+    _, [body] = await answer(a, fake, [Q], [[content("OK"), usage(12)]])
+    chars = estimate_tokens(body["messages"], 1, body["tools"]) - PER_MESSAGE * len(body["messages"])
+    assert chars > 7000 and a.heads == {}  # 12 tokens for 7,000 characters: what a cache hit left to read, at most
+    await answer(a, fake, [Q], [[content("OK"), usage(-(-chars // 8))]])
+    assert a._estimate(body["messages"][:1], k.tools) == -(-chars // 8) + PER_MESSAGE  # an eighth is believed
 
 
 @pytest.mark.anyio
@@ -355,8 +381,10 @@ async def test_a_profile_without_the_usage_option(tmp_path, no_env, monkeypatch,
     a = agent(cfg, fake, Knowledge(L1Store(built_store), cfg))
     items, [body] = await answer(a, fake, [*turns(2), Q], [[content("OK"), usage(100)]])
     assert "stream_options" not in body and {"history": {"given": 2, "kept": 2}} in items
-    assert a._estimate([{"role": "user", "content": "7" * 3000}], []) == 3000 + PER_MESSAGE  # the safe count holds
-    assert a._fit_history([], [*turns(20), Q], 20 * 508, []) == [*turns(20), Q][2:]  # and the whole budget, no tool
+    assert a._estimate([{"role": "user", "content": "7" * 3000}], []) == 3000 + 2 * PER_MESSAGE  # the count holds
+    history = [*turns(20), Q]
+    kept = a._fit_history([], history, 10000, [])  # and the share without tools: three fifths
+    assert a._estimate(kept, []) <= 6000 < a._estimate(history[-len(kept) - 2:], []) and len(kept) < len(history)
 
 
 # --- the brief's regression: a short follow-up after a long answer ----------------------------------
@@ -387,10 +415,10 @@ async def test_a_follow_up_after_a_long_answer_with_lookups_offered(cfg, fake, k
 @pytest.mark.anyio
 async def test_a_follow_up_after_a_long_answer_without_tools(cfg, fake, k):
     """A route that offers no tool and a backend that never reports usage. With the shipped 16,384 tokens such a
-    route keeps the answer without the switch too (its head is small since route-prompt-tools); with 8,192 it is
-    left out today."""
+    route keeps the answer without the switch too (its head is small since route-prompt-tools); with 10,752 (a
+    prompt budget of 6,656) half of the budget is too small for it and three fifths are not."""
     cfg.routing.enabled = cfg.routing.apply = True
-    cfg.llama_server.ctx_size = 8192
+    cfg.llama_server.ctx_size = 10752
     no_tools = route("factual", False, False)
     a = agent(cfg, fake, k)
     _, [body] = await answer(a, fake, CONVERSATION, router=no_tools)
@@ -459,6 +487,37 @@ async def test_refused_twice_or_after_the_first_call(cfg, fake, k):
     assert len(fake.requests) == 2
 
 
+@pytest.mark.anyio
+async def test_refused_on_a_chat_route(cfg, fake, k):
+    cfg.routing.enabled = cfg.routing.apply = True
+    refuse(fake, None, (400, LLAMA_TOO_LONG))  # the router's call goes through, the reasoner's first one is refused
+    history = [*turns(6, chars=2000), Q]
+    items, (first, second) = await answer(agent(cfg, fake, k), fake, history, router=route("chat", False, False, False))
+    assert first["messages"][1:] == history and 2 < len(second["messages"]) < len(first["messages"])
+    tb = cfg.reasoning_policy.thinking_budget
+    for body in (first, second):  # the chat request both times
+        assert body["max_tokens"] == tb.answer_tokens and body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "tools" not in body and "thinking_budget_tokens" not in body
+    assert said(items) == "OK" and {"history": {"given": 6, "kept": len(second["messages"]) - 2}} in items
+
+
+@pytest.mark.anyio
+async def test_refused_after_the_thinking_budget_shrank(cfg, fake, plain):
+    tb = cfg.reasoning_policy.thinking_budget
+    question = {"role": "user", "content": LONG_TASK}  # its own budget: over 3,900 thinking tokens
+    system = {"role": "system", "content": cfg.reasoning_policy.system_prompt}
+    need = agent(cfg, fake, plain)._estimate([system, question], [])
+    cfg.llama_server.ctx_size = need + tb.min_tokens + 500 + tb.answer_tokens  # it fits with 1,524 thinking tokens
+    refuse(fake, (400, LLAMA_TOO_LONG))
+    a = agent(cfg, fake, plain)
+    items, (first, second) = await answer(a, fake, [*turns(2), question])
+    assert first["messages"] == second["messages"] == [system, question]  # the earlier turns were already left out
+    for body in (first, second):  # the shrunk budget both times, within the context
+        assert (body["thinking_budget_tokens"], body["max_tokens"]) == (1524, 1524 + tb.answer_tokens)
+        assert a._estimate(body["messages"], []) + body["max_tokens"] <= cfg.context_tokens
+    assert "(shrunk to fit the prompt)" in trace(items) and said(items) == "OK"
+
+
 def test_the_failure_reaches_a_chat_client_as_before(cfg, fake, plain):
     refuse(fake, (400, LLAMA_TOO_LONG), (400, LLAMA_TOO_LONG))
     with TestClient(create_app(cfg, fake.client(cfg.model_backend), plain)) as c:
@@ -478,7 +537,8 @@ async def test_left_out_turns_are_said(cfg, fake, k):
     history = [*turns(6), Q]
     _, [body] = await answer(agent(cfg, fake, k), fake, [Q], router=no_tools)
     system = body["messages"][0]
-    cfg.llama_server.ctx_size = 1000 + agent(cfg, fake, k)._estimate([system, *history[2:]], [])  # 4 of 6 fit
+    fits = agent(cfg, fake, k)._estimate([system, *history[2:]], [])
+    cfg.llama_server.ctx_size = 1000 + -(-fits * 5 // 3)  # three fifths of the budget hold 4 of 6
     a = agent(cfg, fake, k)
     items, [body] = await answer(a, fake, history, [[reasoning("thinking"), content("Because.")]], router=no_tools)
     assert body["messages"] == [system, *history[2:]]
