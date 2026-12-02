@@ -15,9 +15,10 @@ from typing import Any
 
 import yaml
 
+from haisenberg.router import REQUEST_TYPES  # one vocabulary: the router sorts messages into the labels' types
+
 SPLITS = ("dev", "holdout", "monitor")
 LANGS = ("en", "ru")
-REQUEST_TYPES = ("chat", "factual", "analytic", "audit")
 OFFLINE = ("yes", "likely", "partial", "no", "n/a")
 IN_BASE = ("yes", "likely")  # the offline base holds the needed facts: "I don't know" is then needless
 CHECK_TYPES = ("none", "exact", "numeric", "python_tests")

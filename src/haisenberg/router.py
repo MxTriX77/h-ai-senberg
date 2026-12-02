@@ -1,0 +1,138 @@
+"""Request routing (request-routing): one short model call sorts the last user message before the reasoner runs.
+
+The route says what kind of request the message is (`request_type`, the vocabulary the general eval items are
+labelled with), whether a correct answer depends on facts from outside the conversation (`facts`), whether the
+offline sources are likely to hold them (`sources`) and whether it needs exact calculation (`calculation`). The
+classification is the model's: the prompt and every text around it live in the config (`routing`), and what the
+sources cover is read from the store and the tool texts. A failed call, one that does not fit the context or a reply
+that is not a route gives `routing.fallback` as a whole, with the reason. Nothing acts on the route yet: the loop
+records it (agent.py).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import httpx
+
+from .config import Config
+from .evidence import text_of
+from .llm import LLMClient, UpstreamError, estimate_tokens
+from .tools import SEARCH, Knowledge
+from .verifier import complete
+
+log = logging.getLogger(__name__)
+
+REQUEST_TYPES = ("chat", "factual", "analytic", "audit")
+FLAGS = ("facts", "sources", "calculation")
+STAGE = "router"  # the call's name in a stage log
+TOO_LONG = "too long for the context"
+
+
+@dataclass
+class Route:
+    request_type: str
+    facts: bool
+    sources: bool
+    calculation: bool
+    fallback: str | None = None  # why the configured fallback route was used; None for the router's own route
+
+    def __post_init__(self) -> None:
+        self.facts = self.facts or self.sources  # facts the sources hold are facts from outside the conversation
+
+    def item(self) -> dict[str, Any]:
+        """The route as the loop hands it to in-process callers (`{"route": ...}`)."""
+        return asdict(self)
+
+    def line(self) -> str:
+        """The route's line in the reasoning block."""
+        flags = "; ".join(f"{f}: {'yes' if getattr(self, f) else 'no'}" for f in FLAGS)
+        why = f" (fallback: {self.fallback})" if self.fallback is not None else ""
+        return f"\n\n> route: {self.request_type}; {flags}{why}\n"
+
+
+def read_route(reply: str) -> tuple[Route | None, str]:
+    """(the route the reply gives, '') or (None, why it gives none). The reply's JSON object is the text from its
+    first `{` to its last `}` (a code fence or other text around it is fine); it needs a known `request_type` and
+    `facts`, `sources` and `calculation` as JSON booleans. Nothing is repaired."""
+    start, end = reply.find("{"), reply.rfind("}")
+    try:
+        data = json.loads(reply[start : end + 1]) if 0 <= start < end else None
+    except json.JSONDecodeError:
+        return None, "not valid JSON"
+    if not isinstance(data, dict):
+        return None, "no JSON object"
+    if (kind := data.get("request_type")) not in REQUEST_TYPES:
+        return None, f"unknown request_type {kind!r}" if "request_type" in data else "no request_type"
+    for f in FLAGS:
+        if f not in data:
+            return None, f"no {f}"
+        if not isinstance(data[f], bool):
+            return None, f"{f} is not true or false"
+    return Route(kind, *(data[f] for f in FLAGS)), ""
+
+
+def _fill(template: str, **values: str) -> str:
+    """The template with every `{name}` of `values` replaced in one pass: a value is never read as a placeholder."""
+    return re.sub("|".join(re.escape(f"{{{k}}}") for k in values), lambda m: values[m.group()[1:-1]], template)
+
+
+def sources(cfg: Config, knowledge: Knowledge) -> str:
+    """`{sources}` of the router prompt: one line per knowledge tool the store has, offered to the model or not, in
+    the order the tools are generated (routing.source_line, tools.<name>.description and, for the text search,
+    routing.source_domains with the store's domains); routing.none when the store offers no knowledge."""
+    r = cfg.routing
+    lines = [_fill(r.source_line, description=cfg.tools[name].description, name=name,
+                   domains=_fill(r.source_domains, domains=", ".join(knowledge.domains)) if name == SEARCH else "")
+             for name, _ in knowledge.stored]
+    return "\n".join(lines) or r.none
+
+
+class Router:
+    """The router call: `route(history)` gives the route of the conversation's last user message."""
+
+    def __init__(self, cfg: Config, llm: LLMClient, knowledge: Knowledge):
+        self.cfg = cfg.routing
+        self.llm = llm
+        self.context = cfg.context_tokens
+        self.max_tokens = cfg.model_backend.max_tokens
+        self.chars_per_token = cfg.model_backend.chars_per_token
+        self.system = _fill(self.cfg.prompt, sources=sources(cfg, knowledge))
+
+    def messages(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The router's two messages: the prompt with the sources, and the input with the earlier turns (cut from
+        the start to the last routing.context_chars characters) and the last user message (its first and last halves
+        around routing.cut_mark when it is longer than routing.message_chars)."""
+        r = self.cfg
+        last = max((i for i, m in enumerate(history) if m["role"] == "user"), default=len(history))
+        message = text_of(history[last]["content"]) if last < len(history) else ""
+        if len(message) > r.message_chars:
+            head = r.message_chars // 2
+            message = message[:head] + r.cut_mark + message[len(message) - (r.message_chars - head):]
+        turns = "\n\n".join(f"{m['role']}: {text_of(m.get('content'))}" for m in history[:last]
+                            if m["role"] in ("user", "assistant"))
+        context = turns[-r.context_chars:] if turns and r.context_chars else r.none
+        return [{"role": "system", "content": self.system},
+                {"role": "user", "content": _fill(r.input, context=context, message=message)}]
+
+    def fallback(self, why: str) -> Route:
+        return Route(**self.cfg.fallback.model_dump(), fallback=why)
+
+    async def route(self, history: list[dict[str, Any]]) -> Route:
+        """The route of the last user message: the router's reply read as a route, else the configured fallback with
+        the reason. Never raises for a failed call: the answer goes on as without routing."""
+        messages = self.messages(history)
+        room = self.context - (self.cfg.request.get("max_tokens") or self.max_tokens)
+        if estimate_tokens(messages, self.chars_per_token) > room:
+            return self.fallback(TOO_LONG)
+        try:
+            reply = await complete(self.llm, messages, self.cfg.request, STAGE)
+        except (UpstreamError, httpx.HTTPError) as e:
+            log.error("router call failed: %s", e)
+            return self.fallback(f"failed: {e}")
+        route, why = read_route(reply)
+        return route or self.fallback(why)

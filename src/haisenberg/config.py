@@ -156,6 +156,58 @@ class ReasoningPolicyConfig(_Section):
         return v
 
 
+class RouteConfig(_Section):
+    """A route (haisenberg.router): the kind of request, and whether it needs outside facts, the offline sources and
+    exact calculation."""
+
+    request_type: str  # one of haisenberg.router.REQUEST_TYPES
+    facts: bool
+    sources: bool
+    calculation: bool
+
+    @field_validator("request_type")
+    @classmethod
+    def _known_type(cls, v: str) -> str:
+        from .router import REQUEST_TYPES
+
+        if v not in REQUEST_TYPES:
+            raise ValueError(f"{v!r} is not one of {list(REQUEST_TYPES)}")
+        return v
+
+
+class RoutingConfig(_Section):
+    """Request routing (haisenberg.router): one model call sorts the last user message before the reasoner."""
+
+    enabled: bool  # the router call runs and its route is recorded (layer switch)
+    apply: bool  # layers act on the route; nothing reads it yet (layer switch)
+    prompt: str  # the router's instructions; {sources}: one line per knowledge tool the store has
+    input: str  # the router's user message; {context}: the earlier turns, {message}: the last user message
+    source_line: str  # one line of {sources}: {description}, {name}, {domains}
+    source_domains: str  # {domains} of the text search's line; its own {domains}: the store's domains
+    none: str  # {sources} without a store, {context} without earlier turns
+    cut_mark: str  # put where a long last message was cut
+    request: dict[str, Any] = {}  # fields merged into the router call
+    context_chars: NonNegativeInt  # last characters of the earlier turns the router sees; 0 = none
+    message_chars: PositiveInt  # a longer last message is shown as its first and last halves
+    fallback: RouteConfig  # the route when the call fails or its reply is not a route
+
+    @field_validator("prompt", "input", "source_line", "none")
+    @classmethod
+    def _not_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v
+
+    @field_validator("prompt", "input", "source_line", "source_domains")
+    @classmethod
+    def _placeholders(cls, v: str, info) -> str:
+        needs = {"prompt": ("{sources}",), "input": ("{context}", "{message}"), "source_line": ("{description}",),
+                 "source_domains": ("{domains}",)}[info.field_name]
+        if missing := [p for p in needs if p not in v]:
+            raise ValueError(f"must contain {' and '.join(missing)}")
+        return v
+
+
 class StoreConfig(_Section):
     """A knowledge store: its kind says which ingest script builds it and which code reads it."""
 
@@ -426,6 +478,7 @@ class Config(_Section):
     app: AppConfig
     model_backend: ModelBackendConfig
     reasoning_policy: ReasoningPolicyConfig
+    routing: RoutingConfig
     retrieval: RetrievalConfig
     tools: dict[str, ToolText]
     verifier: VerifierConfig

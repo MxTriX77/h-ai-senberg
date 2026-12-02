@@ -125,6 +125,64 @@ reasoning_policy:
                                            # one match per part: a list line (- x, 1. x, 2) x, b) x, (c) x, A1: x),
                                            # an inline (a) or (1) before a space, or an inline answer label A1:
 
+routing:                                   # request routing: one short call sorts the last user message before the
+                                           # reasoner (what kind of request, outside facts, the offline sources, exact
+                                           # calculation); the route is recorded (a Reasoning line, the eval log), nothing
+                                           # acts on it yet
+  enabled: false                           # the router call runs first and its route is recorded (layer `router`); off
+                                           # until its agreement with the eval labels and its latency are measured
+  apply: false                             # layers act on the route (layer `route_apply`, needs enabled); nothing reads
+                                           # it yet: with it on, every request is the same as with it off
+  prompt: |                                # the router's instructions; {sources}: the store's knowledge tools (source_line)
+    You sort a user's message for an assistant, so that it gets the right kind of help. You do not answer it.
+    Reply with one JSON object and nothing else:
+    {"request_type": "chat" | "factual" | "analytic" | "audit", "facts": true | false, "sources": true | false, "calculation": true | false}
+
+    request_type: what the last message asks for.
+    - chat: a greeting, small talk, thanks, or a remark or question about the assistant itself
+    - factual: asks for a fact, a definition or a short explanation
+    - analytic: asks to work something out, explain in depth, compare, plan, write or code
+    - audit: asks to check, judge or verify statements, a calculation, a report or a list of claims that the message gives
+
+    facts: true when a correct answer depends on facts from outside the conversation, such as names, dates,
+    figures, properties, definitions or events. false when the message brings everything the answer needs, or
+    the answer needs no facts (small talk, writing to order, code, a puzzle, arithmetic on given numbers).
+
+    sources: true when the answer needs facts that the offline sources listed here are likely to hold. false
+    when it needs no outside facts, or when these sources do not cover its subject.
+    Offline sources:
+    {sources}
+
+    calculation: true when the answer has to work out numbers, or needs exact handling of dates, times, lists
+    or schedules. false otherwise.
+
+    The earlier turns are shown only so that a short follow-up can be understood. Sort the last message.
+  input: |                                 # the router's user message; {context}: the earlier turns, {message}: the last one
+    Earlier turns:
+    {context}
+
+    Last message:
+    {message}
+  source_line: "- {description}{domains}"  # one line of {sources} per knowledge tool the store has, offered or not:
+                                           # {description} (tools.<name>.description), {name}, {domains}
+                                           # (source_domains for the text search, else empty)
+  source_domains: " Subject areas: {domains}."   # {domains}: the text search's domains, read from the store
+  none: "(none)"                           # {sources} without a knowledge store (or with max_search_depth 0), {context}
+                                           # without earlier turns
+  cut_mark: "\n[...]\n"                    # put where a last message longer than message_chars was cut
+  request:                                 # fields merged into the router call (per-model quirks, D-013)
+    temperature: 0.0
+    max_tokens: 80                         # the JSON object is about 30 tokens
+    response_format: {type: json_object}   # OpenAI JSON mode; llama-server turns it into a JSON grammar
+    chat_template_kwargs: {enable_thinking: false}   # llama.cpp + Qwen templates: answer at once, no thinking
+  context_chars: 1200                      # the router sees this many last characters of the earlier turns (role: text),
+                                           # so a follow-up such as "and why?" is read in context; 0 = none
+  message_chars: 4000                      # a longer last message is shown as its first and last halves around
+                                           # cut_mark: the call stays short on a pasted document
+  fallback: {request_type: analytic, facts: true, sources: true, calculation: true}
+                                           # the route when the call fails, does not fit the context or its reply is
+                                           # not a route (the reason is recorded): today's behaviour, every layer runs
+
 retrieval:                                 # used from the Layer 1 step on
   raw_dir: "${DATA_DIR:-data}/raw"         # downloads listed in config/sources.yaml
   stores:                                  # knowledge stores: name -> kind (which ingest builds it, which code reads it), path

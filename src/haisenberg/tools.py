@@ -127,6 +127,12 @@ class Knowledge:
             self.tools.append(_tool(COMPUTE, None, cfg, param="operations",
                                     schema={"type": "array", "items": {"type": "string"}}))
 
+    @property
+    def stored(self) -> list[tuple[str, str]]:
+        """(name, kind) of every knowledge tool the store has, offered to the model or not, in the order the tools
+        are generated; `domains` are the text search's."""
+        return list(self._stored.items())
+
     @classmethod
     def open(cls, cfg: Config) -> Knowledge:
         """The stores the knowledge setting enables. Raises ConfigError when it enables a literature store that
