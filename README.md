@@ -451,6 +451,15 @@ For runs with a stage log it prints the measurement tables: answers not given, a
 
 For the older sets it prints markdown tables: code metrics per set and mode (with the fact questions' strict and loose scores, `strict / loose of n`, the parts right line-only next to the body-first parts, and the verdict parts read from the body; `–` for runs scored before body reading), review metrics when the run was reviewed, and with `--base` the change on the items both runs have (solved, parts right, items better and worse, artefacts, latency, review score).
 
+### Lookups
+
+```bash
+uv run python -m evals.lookups base-suite-s7 base-bare-s7                 # when, where and how the model looked up
+uv run python -m evals.lookups base-suite-s7 --list missed                # plus the answers to read: missed|needless|empty
+```
+
+reads the item logs and manifests of recorded runs, without a model or a store, and prints three tables per run and set, and per route group when the logs carry the router's route. A lookup is a call the model made itself (stage `tool`) of any tool but `calculate` and `compute`; `search_web` looks on the web, the others in the store; the verifier's re-searches are counted apart. **When:** the store is expected on an item of a science category whose `offline_base` is `yes`, `likely` or `partial` (and on the older sets S1 and S2), the web, where the run offers `search_web`, on an item whose `offline_base` is `no`; missed: expected and none of that kind made; needless: a lookup of a kind not expected (outside the science categories that is the drift above, counted next to it). **Where:** own lookups in the store and on the web, by tool. **How:** lookups that returned nothing, repeated queries within an answer, lookups whose results back a supported claim (each source id is traced to the lookup that first returned it, through the reasoning trace checked against the stage log; an answer where the two disagree is counted as not mapped), and re-searches per answer with those that returned nothing. Runs without a stage log, or with the checks replayed on recorded answers, are named and skipped.
+
 ### Blind review
 
 ```bash
