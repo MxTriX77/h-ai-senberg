@@ -31,6 +31,7 @@ REQUEST_TYPES = ("chat", "factual", "analytic", "audit")
 FLAGS = ("facts", "sources", "calculation")
 STAGE = "router"  # the call's name in a stage log
 TOO_LONG = "too long for the context"
+FAILED = "failed:"  # starts the reason of a call that failed upstream
 
 
 @dataclass
@@ -133,6 +134,6 @@ class Router:
             reply = await complete(self.llm, messages, self.cfg.request, STAGE)
         except (UpstreamError, httpx.HTTPError) as e:
             log.error("router call failed: %s", e)
-            return self.fallback(f"failed: {e}")
+            return self.fallback(f"{FAILED} {e}")
         route, why = read_route(reply)
         return route or self.fallback(why)

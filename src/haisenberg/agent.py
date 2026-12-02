@@ -8,7 +8,8 @@ configured patterns (`reasoning_policy.tool_call_markup`), and an empty or tool-
 (written calculations are run first); an answer cut off where a call was removed gives way to the most complete one.
 With `evidence.enabled`, a message that lists items to judge then goes through the evidence ledger (evidence.py).
 With `routing.enabled`, the router call (router.py) comes first, and its route follows the tool rounds as a
-`{"route": ...}` item for in-process callers and a line of the reasoning; nothing acts on it yet. Every part the loop adds to a plain model call has a config switch (the system prompt, the tool prompt, each tool,
+`{"route": ...}` item for in-process callers and a line of the reasoning; nothing acts on it yet.
+Every part the loop adds to a plain model call has a config switch (the system prompt, the tool prompt, each tool,
 the thinking budget, the checks, the removal of [S#] markers): with all of them off, the request is the
 conversation with the model's sampling, and the answer is the reply.
 """

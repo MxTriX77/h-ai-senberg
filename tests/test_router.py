@@ -54,8 +54,21 @@ def test_shipped_routing_section(tmp_path, no_env):
     assert r.request == {"temperature": 0.0, "max_tokens": 80, "response_format": {"type": "json_object"},
                          "chat_template_kwargs": {"enable_thinking": False}}
     assert (r.context_chars, r.message_chars) == (1200, 4000)
-    assert r.fallback.model_dump() == {"request_type": "analytic", "facts": True, "sources": True, "calculation": True}
+    assert r.fallback.model_dump() == {"request_type": "audit", "facts": True, "sources": True, "calculation": True}
     assert all(t in r.prompt for t in REQUEST_TYPES)
+
+
+def test_the_switches_from_the_environment(tmp_path, no_env, monkeypatch):
+    path = write(tmp_path)
+    monkeypatch.setenv("ROUTING", "true")
+    r = load_config(path).routing
+    assert (r.enabled, r.apply) == (True, False)
+    monkeypatch.setenv("ROUTE_APPLY", "true")
+    assert load_config(path).routing.apply is True
+    monkeypatch.delenv("ROUTING")
+    monkeypatch.delenv("ROUTE_APPLY")
+    r = load_config(path).routing
+    assert (r.enabled, r.apply) == (False, False)
 
 
 @pytest.mark.parametrize("key, value, named", [
@@ -230,7 +243,7 @@ async def test_the_router_call(cfg, fake):
 async def test_a_failed_call_gives_the_fallback(cfg, fake):
     fake.status = 500
     route = await router(cfg, fake).route([{"role": "user", "content": "hi"}])
-    assert route == Route("analytic", True, True, True, "failed: bad") and len(fake.requests) == 1
+    assert route == Route("audit", True, True, True, "failed: bad") and len(fake.requests) == 1
 
 
 @pytest.mark.anyio
@@ -313,7 +326,7 @@ async def test_a_fallback_route_says_why(cfg, fake, full):
     cfg.routing.enabled = True
     items, *_ = await answer(cfg, fake, full, [{"role": "user", "content": TASK}], [[content("Audit.")]])
     assert {"route": {**cfg.routing.fallback.model_dump(), "fallback": "no JSON object"}} in items
-    assert "\n\n> route: analytic; facts: yes; sources: yes; calculation: yes (fallback: no JSON object)\n" in trace(items)
+    assert "\n\n> route: audit; facts: yes; sources: yes; calculation: yes (fallback: no JSON object)\n" in trace(items)
 
 
 @pytest.mark.anyio
@@ -324,7 +337,7 @@ async def test_a_failed_router_call_changes_nothing(cfg, fake, full):
     items, bodies, stages = await answer(cfg, fake, full, history, ["unavailable"])  # 503 with wait_s 0: failed
     assert stages[0] == "router" and bodies[1:] == off_bodies
     route = next(i["route"] for i in items if "route" in i)
-    assert route["fallback"].startswith("failed: ") and route["request_type"] == "analytic"
+    assert route["fallback"].startswith("failed: ") and route["request_type"] == "audit"
     assert [i for i in items if "route" not in i and not i.get("reasoning_content", "").startswith(
         "\n\n> route:")] == off_items
 

@@ -129,10 +129,11 @@ routing:                                   # request routing: one short call sor
                                            # reasoner (what kind of request, outside facts, the offline sources, exact
                                            # calculation); the route is recorded (a Reasoning line, the eval log), nothing
                                            # acts on it yet
-  enabled: false                           # the router call runs first and its route is recorded (layer `router`); off
-                                           # until its agreement with the eval labels and its latency are measured
-  apply: false                             # layers act on the route (layer `route_apply`, needs enabled); nothing reads
-                                           # it yet: with it on, every request is the same as with it off
+  enabled: "${ROUTING:-false}"             # ROUTING: the router call runs first and its route is recorded (layer
+                                           # `router`); off until its agreement with the eval labels and its latency
+                                           # are measured
+  apply: "${ROUTE_APPLY:-false}"           # ROUTE_APPLY: layers act on the route (layer `route_apply`, needs enabled);
+                                           # nothing reads it yet: with it on, every request is the same as with it off
   prompt: |                                # the router's instructions; {sources}: the store's knowledge tools (source_line)
     You sort a user's message for an assistant, so that it gets the right kind of help. You do not answer it.
     Reply with one JSON object and nothing else:
@@ -179,9 +180,11 @@ routing:                                   # request routing: one short call sor
                                            # so a follow-up such as "and why?" is read in context; 0 = none
   message_chars: 4000                      # a longer last message is shown as its first and last halves around
                                            # cut_mark: the call stays short on a pasted document
-  fallback: {request_type: analytic, facts: true, sources: true, calculation: true}
+  fallback: {request_type: audit, facts: true, sources: true, calculation: true}
                                            # the route when the call fails, does not fit the context or its reply is
-                                           # not a route (the reason is recorded): today's behaviour, every layer runs
+                                           # not a route (the reason is recorded): today's behaviour. audit with every
+                                           # flag on, since once layers follow the route only that one keeps the whole
+                                           # prompt, every tool, every check and the ledger on a listed message
 
 retrieval:                                 # used from the Layer 1 step on
   raw_dir: "${DATA_DIR:-data}/raw"         # downloads listed in config/sources.yaml

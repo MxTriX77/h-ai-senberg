@@ -10,7 +10,7 @@ import yaml
 
 import evals.route as route
 import evals.run as run
-from conftest import REPO, content
+from conftest import REPO, UNAVAILABLE, content
 from evals import layers
 from evals.bare import Bare
 from evals.run import load_modes, prepare, read_logs, run_eval, run_one
@@ -222,6 +222,36 @@ def test_scoring_halves_are_fixed_and_disjoint(cli, fake):
     assert picked["a1"] == picked["a2"] and picked["a1"] and picked["b1"]
     assert not picked["a1"] & picked["b1"] and picked["a1"] | picked["b1"] == every
     assert all(route.half(i) == "a" for i in picked["a1"])
+
+
+def test_a_limit_samples_inside_the_half(cli, fake):
+    runs, items, _ = cli
+    fake.chunks = [content(FACTUAL)]
+    every = {it["id"] for it in yaml.safe_load(items.read_text(encoding="utf-8"))["items"]}
+    half_a = {i for i in every if route.half(i) == "a"}
+    assert 1 < len(half_a) < len(every)
+    assert route.main(["--run-id", "l1", "--items", str(items), "--half", "a", "--limit", str(len(half_a))]) == 0
+    assert {p.stem for p in (runs / "l1" / "items").glob("*.json")} == half_a  # the whole half, not a share of it
+    assert route.main(["--run-id", "l2", "--items", str(items), "--half", "a", "--limit", "1"]) == 0
+    assert {p.stem for p in (runs / "l2" / "items").glob("*.json")} <= half_a
+
+
+def test_a_failed_call_leaves_no_record_and_runs_again(cli, fake, capsys):
+    runs, items, _ = cli
+    two = ["--run-id", "f1", "--items", str(items), "--ids", "science-dev-001,conversation-dev-001"]
+    fake.scripts = [[content(FACTUAL)], UNAVAILABLE]  # the second call fails upstream (503, no waiting)
+    assert route.main(two) == 1
+    out = capsys.readouterr().out
+    assert "conversation-dev-001     call failed: Loading model (no record)" in out
+    assert report_of(out).startswith("router: 1 items\n")  # the report of the items that have a record
+    assert out.rstrip().endswith("1 router calls failed upstream and have no record: run again with the same --run-id")
+    assert sorted(p.stem for p in (runs / "f1" / "items").glob("*.json")) == ["science-dev-001"]
+    fake.chunks = [content("Chat, I think.")]  # an unreadable reply is the router's result: a record
+    assert route.main(two) == 0
+    out = capsys.readouterr().out
+    assert "1 items already done" in out and len(fake.requests) == 3 and "router: 2 items" in out
+    rec = json.loads((runs / "f1" / "items" / "conversation-dev-001.json").read_text(encoding="utf-8"))
+    assert rec["route"]["fallback"] == "no JSON object" and rec["route"]["request_type"] == "audit"
 
 
 def test_scoring_refuses_items_of_another_schema(cli, fake, tmp_path, capsys):

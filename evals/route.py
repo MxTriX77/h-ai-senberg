@@ -6,10 +6,12 @@
 Only the router call is made (haisenberg.router), one per item, on the item's earlier turns and prompt, with the
 configured `routing` section whatever `routing.enabled` says. A run is a folder ${DATA_DIR:-data}/evals/<run-id>/
 with the runner's manifest (evals.run) and one record per item in items/: the route with its fallback reason, the
-seconds of the call and its prompt and completion tokens. It resumes item by item under the same run id and is
-refused when the config changed (one run id per prompt version). `--half a|b` keeps one fixed half of the selected
-items, by a hash of the id alone: tune the router prompt on one half, check it on the other. The report is printed
-from the records and the items' labels, without a model, so a finished run prints it again at once.
+seconds of the call and its prompt and completion tokens. A call that failed upstream leaves no record: the command
+goes on, says how many failed and exits with status 1. It resumes item by item under the same run id (running the
+failed ones again) and is refused when the config changed (one run id per prompt version). `--half a|b` keeps one
+fixed half of the items, by a hash of the id alone, before `--limit`: tune the router prompt on one half, check it
+on the other. The report is printed from the records and the items' labels, without a model, so a finished run
+prints it again at once.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from evals.measure import _p90
 from haisenberg import stages
 from haisenberg.config import ConfigError, load_config
 from haisenberg.llm import LLMClient
-from haisenberg.router import FLAGS, REQUEST_TYPES, STAGE, Router
+from haisenberg.router import FAILED, FLAGS, REQUEST_TYPES, STAGE, Router
 from haisenberg.tools import Knowledge
 
 MODE = "route"  # the manifest's mode: router calls only
@@ -65,22 +67,30 @@ async def route_one(router: Router, q: dict[str, Any]) -> dict[str, Any]:
             "prompt_tokens": call.get("prompt_tokens"), "completion_tokens": call.get("completion_tokens")}
 
 
-async def score(router: Router, items: list[dict[str, Any]], folder: Path) -> None:
-    """Route the items without a record in the folder, writing each record when its call is done."""
+async def score(router: Router, items: list[dict[str, Any]], folder: Path) -> int:
+    """Route the items without a record in the folder, writing each record when its call is done; returns how many
+    calls failed upstream. Such a call is the backend's failure, not the router's result: it leaves no record, so a
+    resume runs it again (an unreadable reply or a call too long for the context is a record)."""
     (folder / "items").mkdir(parents=True, exist_ok=True)
     todo = [q for q in items if not (folder / "items" / f"{q['id']}.json").is_file()]
     if len(todo) < len(items):
         print(f"{len(items) - len(todo)} items already done", flush=True)
+    failed = 0
     for i, q in enumerate(todo, 1):
         record = await route_one(router, q)
+        if (record["route"]["fallback"] or "").startswith(FAILED):
+            failed += 1
+            print(f"[{i}/{len(todo)}] {q['id']:<24} call {record['route']['fallback']} (no record)", flush=True)
+            continue
         (folder / "items" / f"{q['id']}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2),
                                                            encoding="utf-8")
         print(f"[{i}/{len(todo)}] {q['id']:<24} {shown(record['route'])}  {record['seconds']:.2f} s", flush=True)
+    return failed
 
 
 def shown(route: dict[str, Any]) -> str:
     """A route in a few words, for a progress line and a disagreement."""
-    flags =", ".join(f"{f} {'yes' if route[f] else 'no'}" for f in FLAGS)
+    flags = ", ".join(f"{f} {'yes' if route[f] else 'no'}" for f in FLAGS)
     return f"{route['request_type']}, {flags}" + (f" (fallback: {route['fallback']})" if route["fallback"] else "")
 
 
@@ -153,15 +163,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lang", help="items in these languages only (comma-separated)")
     parser.add_argument("--ids", help="comma-separated item ids")
     parser.add_argument("--limit", type=int, help="N items, a share of each category in proportion to its size")
-    parser.add_argument("--half", choices=("a", "b"), help="one fixed half of the selected items (by their ids)")
+    parser.add_argument("--half", choices=("a", "b"), help="one fixed half of the items (by their ids), before --limit")
     args = parser.parse_args(argv)
     try:
         cfg = load_config()
         run.prepare(cfg, run.load_modes())  # evals.request (the token counts) as in every eval run
         items = keep(load(args.items), run._listed(args.category), run._listed(args.request_type),
                      run._listed(args.lang))
+        items = [q for q in items if args.half in (None, half(q["id"]))]  # before --limit: a limit samples the half
         items = run.pick(items, run._listed(args.ids) or None, args.limit)
-        items = [q for q in items if args.half in (None, half(q["id"]))]
         if not items:
             raise ValueError("no items selected")
         folder = run.runs_dir() / args.run_id
@@ -173,19 +183,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
-    async def go() -> None:
+    async def go() -> int:
         llm = LLMClient(cfg.model_backend)
         try:
-            await score(Router(cfg, llm, knowledge), items, folder)
+            return await score(Router(cfg, llm, knowledge), items, folder)
         finally:
             await llm.aclose()
 
-    asyncio.run(go())
-    records = [json.loads((folder / "items" / f"{q['id']}.json").read_text(encoding="utf-8")) for q in items]
+    failed = asyncio.run(go())
+    paths = [folder / "items" / f"{q['id']}.json" for q in items]
+    records = [json.loads(p.read_text(encoding="utf-8")) for p in paths if p.is_file()]
     print()
-    print(report(records, items, cfg.evals.science_categories))
+    if records:
+        print(report(records, items, cfg.evals.science_categories))
     print(f"run: {folder}")
-    return 0
+    if failed:
+        print(f"{failed} router calls failed upstream and have no record: run again with the same --run-id")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

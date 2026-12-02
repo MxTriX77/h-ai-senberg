@@ -107,7 +107,7 @@ def registry(cfg: Config) -> list[Layer]:
               *_flag("routing", "enabled")),
         Layer("route_apply", "layers act on the route (none does yet)", "routing.apply", *_flag("routing", "apply"),
               needs=(("router",),)),
-        Layer("system_prompt","the suite's rules as the system message", f"{rp}.use_system_prompt",
+        Layer("system_prompt", "the suite's rules as the system message", f"{rp}.use_system_prompt",
               *_flag(rp, "use_system_prompt")),
         Layer("tool_prompt", "the tool and citation instructions", f"{rp}.use_tool_prompt",
               *_flag(rp, "use_tool_prompt"), needs=(tuple(tools),)),

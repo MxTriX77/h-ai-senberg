@@ -129,7 +129,7 @@ def test_needs_are_errors_not_repairs(shipped):
 
 
 @pytest.mark.parametrize("base, plus, minus, error", [
-    ("config", [], ["reviews"], "unknown layer 'reviews'; known: system_prompt, tool_prompt, "),
+    ("config", [], ["reviews"], "unknown layer 'reviews'; known: router, route_apply, system_prompt, tool_prompt, "),
     ("config", [], ["independent"], "layer independent is already off"),
     ("config", ["review"], [], "layer review is already on"),
     ("config", ["independent"], ["independent"], "layer independent is already off"),
