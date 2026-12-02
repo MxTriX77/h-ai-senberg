@@ -25,3 +25,6 @@ llama_server:
   flags:
     n-cpu-moe: "${N_CPU_MOE:-32}"           # expert layers kept in RAM; raise if CUDA runs out of memory
     reasoning-budget: "${REASONING_BUDGET:-8192}"   # hard cap; per call: reasoning_policy.thinking_budget (quality over speed)
+    n-predict: 12288                       # the server cuts every reply here, thinking included: room for the longest
+                                           # call, thinking 8192 + answer_tokens 4096 (config.yaml's 8192 left no
+                                           # answer after a full budget; checked at load)

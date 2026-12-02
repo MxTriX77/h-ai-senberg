@@ -2,6 +2,9 @@
 # Any string may use ${VAR} or ${VAR:-default}; values come from the environment or `.env`
 # (the real environment wins). Every variable used here is listed in `.env.example`.
 # Relative paths resolve against the project root (the folder that holds `config/`).
+# Request fields (model_backend.extra_body, usage_request and every `request` / `*_request` below) are sent as they
+# are; a field whose value is null is not sent. Set a field to null in a profile to stop sending it (e.g. a hosted
+# API that rejects llama.cpp's chat_template_kwargs or top_k).
 
 app:
   host: "${APP_HOST:-127.0.0.1}"
@@ -810,7 +813,9 @@ llama_server:                              # local reasoner, started by `uv run 
     reasoning-budget: "${REASONING_BUDGET:-4096}"                 # hard cap on thinking (Qwen3.5 otherwise thinks ~4k tokens, ~6 min
                                                                   # at 11 t/s); per call: reasoning_policy.thinking_budget
     parallel: 1
-    n-predict: 8192
+    n-predict: 8192                        # the server cuts every reply here, thinking included, whatever max_tokens a
+                                           # call asks for: at least the longest one (here thinking_budget.max_tokens +
+                                           # answer_tokens = 7168; checked at load); -1 = no limit
     gpu-layers: "${GPU_LAYERS:-99}"                         # all layers on the GPU: 9B Q4_K_M just fits in 6 GB
     fit: "off"                             # auto-fit keeps 1 GB free and pushes most layers to the CPU (5x slower)
     flash-attn: auto

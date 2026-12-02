@@ -25,7 +25,7 @@ from .l1.dense import non_latin
 from .l1.store import STOPWORDS, Value
 from .l1.text import parse_formula, to_hill
 from .l1.units import parse_unit, read_unit, same_unit
-from .llm import LLMClient, UpstreamError, estimate_tokens
+from .llm import LENGTH, LLMClient, UpstreamError, estimate_tokens
 from .stages import CHECK, MODEL, stage
 from .tools import SEARCH, Knowledge, Source, Sources, term_share
 
@@ -45,6 +45,7 @@ NOT_FOUND, NOT_CHECKED = "not_found", "not_checked"
 STATUSES = (SUPPORTED, PARTLY, CONTRADICTED, NOT_STATED, NOT_FOUND, NOT_CHECKED)
 _OPEN = (PARTLY, NOT_STATED, NOT_FOUND, NOT_CHECKED)  # the statuses of an unsettled claim; an earlier one says more
 NO_VERDICT = "judge: no verdict"  # the note of a claim that a judge reply has no line for
+CUT = "reply cut at its token limit"  # why a reply that ended with finish_reason LENGTH rewrites nothing
 
 # Same-length normalisation for reading numbers and formulas, so spans stay valid in the original text.
 _NORM = str.maketrans("−⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉  \xa0", "--+01234567890123456789   ")
@@ -1532,10 +1533,14 @@ class Verifier:
             yield answer, []
             return
         try:
-            reply = await self._complete(messages, "review")
+            reply, finish = await self._complete(messages, "review")
         except (UpstreamError, httpx.HTTPError) as e:
             log.error("consistency review failed: %s", e)
             yield _say(f"\n\nConsistency review failed: {e}\n")
+            yield answer, []
+            return
+        if finish == LENGTH:  # its last fix may end mid-line: half a sentence would replace the answer's text
+            yield _say(f"\n\nConsistency review: {CUT}, no fix applied\n")
             yield answer, []
             return
         blocks, applied = parse_fixes(reply), []
@@ -1632,12 +1637,15 @@ class Verifier:
                 "passages": [s.id for s in passages], "reply": ""}
         calls.append(call)
         try:
-            reply = await self._complete(messages, stage_name)
+            reply, finish = await self._complete(messages, stage_name)
         except (UpstreamError, httpx.HTTPError) as e:
             log.error("judge call failed: %s", e)
             yield _say(f"- judge failed: {e}\n")
             return
         call["reply"] = reply
+        cut = finish == LENGTH  # its verdicts count, but none of its corrections or removals rewrites a claim
+        if cut:
+            yield _say(f"- judge {CUT}: no claim is corrected or removed by it\n")
         verdicts = parse_verdicts(reply, given, quotes)
         for c in claims:
             if quotes and c.n not in verdicts:  # no line for it (a reply cut off, a claim left out): not rated
@@ -1684,6 +1692,9 @@ class Verifier:
                 c.outcome, c.note = UNVERIFIED, (f"{c.note}, not applied: a web source differs"
                                                  f" ({', '.join(s.id for s in basis)})"
                                                  + (f": {correction}" if correction else ""))
+            elif verdict == "contradicts" and cut:  # its line may be the one cut off mid-correction
+                c.outcome, c.note = UNVERIFIED, (f"{c.note}, not applied: {CUT}"
+                                                 + (f": {correction}" if correction else ""))
             elif why:  # a rewrite, or a value no passage states: the claim stays as written
                 c.outcome, c.note = UNVERIFIED, f"{c.note}, correction not applied ({why}): {correction}"
             elif verdict == "contradicts" and not correction and (self.cfg.keep_uncorrected or c.read):
@@ -1698,23 +1709,27 @@ class Verifier:
                 _open_status(c, verdict if verdict in (NOT_STATED, NOT_FOUND) else NOT_STATED)
             yield _say(f"- C{c.n} {c.note}\n")
 
-    async def _complete(self, messages: list[dict[str, Any]], stage_name: str) -> str:
-        """The judge's answer text; its reasoning tokens, if any, are ignored."""
+    async def _complete(self, messages: list[dict[str, Any]], stage_name: str) -> tuple[str, str | None]:
+        """The judge's answer text and finish reason (see complete); its reasoning tokens, if any, are ignored."""
         return await complete(self.llm, messages, self.cfg.request, stage_name)
 
 
 async def complete(llm: LLMClient, messages: list[dict[str, Any]], request: dict[str, Any],
-                   stage_name: str = MODEL) -> str:
-    """The answer text of one call with these request fields (named `stage_name` in an open stage log); its
-    reasoning tokens, if any, are ignored."""
+                   stage_name: str = MODEL) -> tuple[str, str | None]:
+    """(answer text, finish reason) of one call with these request fields (named `stage_name` in an open stage
+    log); its reasoning tokens, if any, are ignored. A finish reason LENGTH: the reply was cut at its max_tokens, so
+    a caller whose reply replaces text takes it as no reply."""
     parts: list[str] = []
+    finish = None
     stream = llm.stream_chat(messages, stage=stage_name, **request)
     try:
         async for chunk in stream:
-            parts.append(((chunk.get("choices") or [{}])[0].get("delta") or {}).get("content") or "")
+            choice = (chunk.get("choices") or [{}])[0]
+            parts.append((choice.get("delta") or {}).get("content") or "")
+            finish = choice.get("finish_reason") or finish
     finally:
         await stream.aclose()
-    return "".join(parts)
+    return "".join(parts), finish
 
 
 # --- answer -----------------------------------------------------------------------------------------

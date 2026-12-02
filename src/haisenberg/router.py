@@ -180,7 +180,7 @@ class Router:
         if estimate_tokens(messages, self.chars_per_token) > room:
             return self.fallback(TOO_LONG)
         try:
-            reply = await complete(self.llm, messages, self.cfg.request, STAGE)
+            reply, _ = await complete(self.llm, messages, self.cfg.request, STAGE)  # cut: no object, the fallback
         except (UpstreamError, httpx.HTTPError, ValueError, TypeError) as e:  # also a malformed stream line
             log.error("router call failed: %s", e)
             return self.fallback(f"{FAILED} {e}")

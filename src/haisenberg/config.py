@@ -27,6 +27,7 @@ CONFIG_ENV = "HAISENBERG_CONFIG"
 PROFILE_ENV = "MODEL_PROFILE"  # selects config/model_cfg/<name>.yaml, merged over config/config.yaml
 PROFILES_DIR = "model_cfg"  # the folder next to config.yaml that holds only the model profiles
 CAP_FLAG = "reasoning-budget"  # llama_server.flags: the server's hard cap on thinking tokens
+PREDICT_FLAG = "n-predict"  # llama_server.flags: the server's limit on the tokens of one reply, thinking included
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
@@ -639,6 +640,42 @@ class Config(_Section):
             raise ValueError(f"reasoning_policy.thinking_budget.max_tokens ({cap}) + evidence.item_answer_tokens"
                              f" ({ev.item_answer_tokens}) leaves no room for an item's prompt in the context"
                              f" ({self.context_tokens} tokens)")
+        return self
+
+    @model_validator(mode="after")
+    def _replies_fit(self) -> Config:
+        """A local llama-server cuts every reply at its n-predict tokens, thinking included, whatever max_tokens a
+        call asks for: n-predict is at least the longest reply a call of this config asks for, or negative (-1: no
+        limit). A remote backend's limit is not known here. The independent item calls are not counted: they are
+        off (D-046), and while evidence.item_answer_tokens is not above answer_tokens a reasoner call asks for more."""
+        server, tb = self.llama_server, self.reasoning_policy.thinking_budget
+        limit = server.flags.get(PREDICT_FLAG)
+        if not server.enabled or limit is None or isinstance(limit, bool) or limit == "":  # the launcher sends no value
+            return self
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            raise ValueError(f"llama_server.flags.{PREDICT_FLAG}: {limit!r} is not a whole number") from None
+        asked = [("model_backend.max_tokens", self.model_backend.max_tokens)]  # a call without its own max_tokens
+        if tb.field:  # a reasoner call: its budget and the answer room (without a budget sent: the same room)
+            asked.append((f"reasoning_policy.thinking_budget.max_tokens + answer_tokens ({tb.max_tokens} +"
+                          f" {tb.answer_tokens})", tb.max_tokens + tb.answer_tokens))
+        for name, request in {"model_backend.extra_body": self.model_backend.extra_body,
+                              "model_backend.usage_request": self.model_backend.usage_request or {},
+                              "reasoning_policy.answer_retry_request": self.reasoning_policy.answer_retry_request,
+                              "routing.request": self.routing.request,
+                              "routing.chat_request": self.routing.chat_request,
+                              "verifier.request": self.verifier.request,
+                              "evidence.ledger_request": self.evidence.ledger_request,
+                              "evidence.writer_request": self.evidence.writer_request,
+                              "evals.request": self.evals.request}.items():
+            if isinstance(n := request.get("max_tokens"), int) and not isinstance(n, bool):
+                asked.append((f"{name}.max_tokens", n))
+        key, need = max(asked, key=lambda a: a[1])
+        if 0 <= limit < need:  # -1: no limit
+            raise ValueError(f"llama_server.flags.{PREDICT_FLAG} ({limit}) cuts the longest reply a call may ask for:"
+                             f" {key} = {need} tokens; set {PREDICT_FLAG} to at least {need} (or -1, no limit) in the"
+                             " model profile, or lower that setting")
         return self
 
 

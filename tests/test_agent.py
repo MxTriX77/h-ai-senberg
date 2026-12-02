@@ -394,6 +394,24 @@ def test_complete_answer_kept_over_a_longer_fragment(client, fake):
     assert "answer kept: the draft (complete, 25 characters)" in reasoning_text(r)  # no listed items: as before
 
 
+def test_a_retry_cut_at_its_token_limit_never_replaces_an_earlier_answer(client, fake):
+    """A retry that ended at its max_tokens (finish_reason length) is part of an answer: a reply that ended is kept
+    over it, however much more the retry wrote."""
+    unknown = "<function=browse>\n<parameter=url>\nx\n</parameter>\n</function>"
+    fake.scripts = [[content(unknown + "\nCaffeine is 194.19 g/mol.")],
+                    [content("Caffeine is 194.19 g/mol, and its formula is C8H10N4"), finish("length")]]
+    r = chat(client)
+    assert answer(r) == "Caffeine is 194.19 g/mol." and len(fake.requests) == 2
+    assert "answer kept: the draft (complete, 25 characters)" in reasoning_text(r)
+
+
+def test_a_retry_cut_at_its_token_limit_is_kept_when_nothing_else_was_written(client, fake):
+    fake.scripts = [[reasoning("the whole answer, A1: 42"), finish("stop")], [content("A1: 4"), finish("length")]]
+    r = chat(client)
+    assert answer(r) == "A1: 4" and len(fake.requests) == 2  # as a draft cut at its limit is the answer
+    assert "answer kept: the retry (reply cut at its token limit, 5 characters)" in reasoning_text(r)
+
+
 def test_tool_call_written_as_text_is_run_when_rounds_are_left(client, fake):
     fake.scripts = [[content("I compute it.\n" + XML_CALL)], [content("It is 480.")]]
     r = chat(client)

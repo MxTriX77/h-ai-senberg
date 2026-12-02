@@ -398,6 +398,48 @@ def test_big_profile_budget(tmp_path, monkeypatch):
     tb = cfg.reasoning_policy.thinking_budget
     assert (tb.min_tokens, tb.max_tokens, tb.answer_tokens) == (4096, 8192, 4096)
     assert cfg.llama_server.flags["reasoning-budget"] == "8192"
+    assert cfg.llama_server.flags["n-predict"] == 12288  # the longest reply: thinking 8192 + answer 4096
+
+
+def test_big_profile_needs_its_own_reply_limit(tmp_path, monkeypatch):
+    """The 35B profile thinks up to 8192 tokens and answers in up to 4096: under the base config's n-predict (8192) a
+    full budget would leave no answer, so that setup is refused, naming the profile, the key and the numbers."""
+    root = tmp_path / "p"
+    path = write(root)
+    profile = REPO / "config" / "model_cfg" / "qwen3.5-35b-a3b-heretic.yaml"
+    data = yaml.safe_load(profile.read_text(encoding="utf-8"))
+    del data["llama_server"]["flags"]["n-predict"]
+    write_profile(root, profile.stem, data)
+    monkeypatch.setenv(PROFILE_ENV, profile.stem)
+    with pytest.raises(ConfigError, match=r"qwen3\.5-35b-a3b-heretic\.yaml: .*llama_server\.flags\.n-predict \(8192\)"
+                                          r" cuts .*thinking_budget\.max_tokens \+ answer_tokens \(8192 \+ 4096\) ="
+                                          r" 12288 tokens; set n-predict to at least 12288"):
+        load_config(path)
+
+
+def test_server_reply_limit_fits_the_longest_reply(tmp_path):
+    """llama-server cuts every reply at n-predict tokens, thinking included, whatever a call's max_tokens: the shipped
+    8192 holds the longest reply the config asks for (a reasoner call, thinking 4096 + answer 3072 = 7168). Less is
+    refused with the key and the numbers; -1 (no limit) and a remote backend are not checked."""
+    data = base()
+    assert data["llama_server"]["flags"]["n-predict"] == 8192 and load_config(write(tmp_path, data))
+    data["llama_server"]["flags"]["n-predict"] = 7167
+    with pytest.raises(ConfigError, match=r"llama_server\.flags\.n-predict \(7167\) cuts the longest reply a call may"
+                                          r" ask for: reasoning_policy\.thinking_budget\.max_tokens \+ answer_tokens"
+                                          r" \(4096 \+ 3072\) = 7168 tokens; set n-predict to at least 7168"):
+        load_config(write(tmp_path, data))
+    for limit in (7168, "7168", -1):
+        data["llama_server"]["flags"]["n-predict"] = limit
+        assert load_config(write(tmp_path, data)).llama_server.flags["n-predict"] == limit
+    data["llama_server"]["flags"]["n-predict"] = 8192
+    data["evidence"]["writer_request"]["max_tokens"] = 9000  # a call that asks for more than a reasoner call
+    with pytest.raises(ConfigError, match=r"n-predict \(8192\) cuts .*: evidence\.writer_request\.max_tokens = 9000"):
+        load_config(write(tmp_path, data))
+    data["llama_server"]["enabled"] = False  # a remote backend: its own limit is not known here
+    assert load_config(write(tmp_path, data)).evidence.writer_request["max_tokens"] == 9000
+    data["llama_server"].update(enabled=True, flags={**data["llama_server"]["flags"], "n-predict": "many"})
+    with pytest.raises(ConfigError, match=r"llama_server\.flags\.n-predict: 'many' is not a whole number"):
+        load_config(write(tmp_path, data))
 
 
 def test_consistency_review_is_off_for_the_9b_heretic_profile_only(tmp_path, monkeypatch):

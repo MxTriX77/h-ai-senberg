@@ -634,6 +634,23 @@ def test_plain_answer_is_silent(cfg, fake, knowledge):
     assert "C2 judge: contradicts S1" in steps and "C2 corrected from S1" in steps
 
 
+def test_a_judge_reply_cut_at_its_token_limit_rewrites_no_claim(cfg, fake, knowledge):
+    """The same reply as above, ended at its max_tokens: a correction in it may be the line cut off mid-sentence, so
+    none is applied; its other verdicts count (a support rewrites nothing)."""
+    fake.scripts = [
+        SEARCH_ETHANOL,
+        [content("Ethanol is a volatile, flammable, colorless liquid [S1]. It is blue [S1]. Let me know more.")],
+        [content("C1: supports S1\nC2: contradicts S1 | Ethanol is colorless.\nC3: no_claim"), finish("length")],
+    ]
+    with TestClient(create_app(cfg, fake.client(cfg.model_backend), knowledge)) as c:
+        r = chat(c)
+    assert answer(r) == "Ethanol is a volatile, flammable, colorless liquid. It is blue. Let me know more."
+    steps = reasoning_text(r)
+    assert "judge reply cut at its token limit: no claim is corrected or removed by it" in steps
+    assert "C2 judge: contradicts S1, not applied: reply cut at its token limit: Ethanol is colorless." in steps
+    assert "C1 judge: supports S1" in steps and "corrected from" not in steps and len(fake.requests) == 3
+
+
 def test_found_on_re_search(client, fake):
     fake.scripts = [
         [content("Benzene boils at 80.1 °C.")],  # no tool call, no citation: straight to re-search
@@ -1337,9 +1354,10 @@ REPORT = ("The payback is 5000 / 1200 = 4.17 years, and the gap is 96 °C − (�
           "- **B:** True")
 
 
-async def review(cfg, fake, knowledge, reply, text=REPORT, task="Task."):
-    """The answer after the consistency review answered `reply`, and the review's reasoning lines."""
-    fake.scripts = [[content(reply)]]
+async def review(cfg, fake, knowledge, reply, text=REPORT, task="Task.", end=()):
+    """The answer after the consistency review answered `reply` (then the chunks `end`), and the review's reasoning
+    lines."""
+    fake.scripts = [[content(reply), *end]]
     lines, result = [], None
     async for item in Verifier(cfg, fake.client(cfg.model_backend), knowledge)._consistency(task, text):
         if isinstance(item, tuple):
@@ -1361,6 +1379,16 @@ async def test_review_fix_with_a_quoted_conflict_applied(cfg, fake, knowledge, o
     cfg.verifier.consistency_keep_verdicts = False  # the quote rule, on verdicts too
     text, steps = await review(cfg, fake, knowledge, f"OLD: {old}\nNEW: {new}\nCONFLICT: {conflict}\nWHY: w")
     assert text == REPORT.replace(old, new) and f"{old!r} → {new!r} (w)" in steps
+
+
+@pytest.mark.anyio
+async def test_a_review_reply_cut_at_its_token_limit_fixes_nothing(cfg, fake, knowledge):
+    """Its last fix may stop mid-line (`NEW: A2: 11`): a reply that ended at its max_tokens changes no text."""
+    cfg.verifier.consistency_keep_verdicts = False
+    reply = "OLD: A2: 120\nNEW: A2: 114\nCONFLICT: ΔT = 96 − (−18) ≈ 114 °C\nWHY: w"  # applied when not cut (above)
+    text, steps = await review(cfg, fake, knowledge, reply, end=[finish("length")])
+    assert text == REPORT and "Consistency review: reply cut at its token limit, no fix applied" in steps
+    assert "→" not in steps
 
 
 @pytest.mark.anyio

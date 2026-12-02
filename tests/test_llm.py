@@ -1,10 +1,11 @@
 import json
+import shutil
 
 import httpx
 import numpy as np
 import pytest
 
-from conftest import CONNECT_ERROR, DISCONNECT, UNAVAILABLE, content, reasoning
+from conftest import CONNECT_ERROR, DISCONNECT, REPO, UNAVAILABLE, content, reasoning
 from haisenberg import llm
 from haisenberg.config import load_config
 from haisenberg.llm import EmbeddingClient, LLMClient, UpstreamError, estimate_tokens
@@ -38,6 +39,50 @@ async def test_per_call_fields_win(cfg, fake):
     body = fake.last_body
     assert body["tools"] == tools and body["temperature"] == 0 and body["top_k"] == 20
     assert body["model"] == b.model_id and body["max_tokens"] == b.max_tokens
+
+
+async def test_a_null_field_is_not_sent(cfg, fake):
+    """A field set to null (how a model profile stops sending it) is left out of the body, from extra_body and from a
+    call's own fields alike, also over the value it would override; nested and falsy values are sent as they are."""
+    b = cfg.model_backend
+    b.extra_body = {"top_k": None, "min_p": 0.0, "chat_template_kwargs": {"enable_thinking": None}}
+    messages = [*USER, {"role": "assistant", "content": None, "tool_calls": []}]
+    [c async for c in fake.client(b).stream_chat(messages, response_format=None, max_tokens=None, temperature=0)]
+    body = fake.last_body
+    assert "top_k" not in body and "response_format" not in body and "max_tokens" not in body
+    assert body["min_p"] == 0.0 and body["temperature"] == 0 and body["messages"] == messages
+    assert body["chat_template_kwargs"] == {"enable_thinking": None} and body["model"] == b.model_id
+
+
+@pytest.mark.parametrize("profile", [None, "qwen3.5-9b", "qwen3.5-9b-heretic-v2"])
+async def test_shipped_request_bodies_are_unchanged(tmp_path, fake, monkeypatch, profile):
+    """The shipped config and the 9B profiles have no null request field, so every kind of call sends, byte for byte,
+    the body it sent before null fields were left out: the client's own fields, extra_body, then the call's."""
+    for name in ("MODEL_PROFILE", "EVAL_SEED"):
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path / "config" / "config.yaml"
+    (path.parent / "model_cfg").mkdir(parents=True)
+    shutil.copy(REPO / "config" / "config.yaml", path)
+    if profile:
+        shutil.copy(REPO / "config" / "model_cfg" / f"{profile}.yaml", path.parent / "model_cfg")
+        monkeypatch.setenv("MODEL_PROFILE", profile)
+    cfg = load_config(path)
+    b, tb = cfg.model_backend, cfg.reasoning_policy.thinking_budget
+    calls = {  # every request mapping the code merges into a call, as shipped
+        "plain": {}, "usage": b.usage_request or {}, "retry": cfg.reasoning_policy.answer_retry_request,
+        "router": cfg.routing.request, "chat": cfg.routing.chat_request, "judge": cfg.verifier.request,
+        "ledger": cfg.evidence.ledger_request, "writer": cfg.evidence.writer_request,
+        "item": cfg.evidence.item_request, "evals": cfg.evals.request,
+        "reasoner": {tb.field: tb.max_tokens, "max_tokens": tb.max_tokens + tb.answer_tokens},
+    }
+    client = fake.client(b)
+    for name, fields in calls.items():
+        [c async for c in client.stream_chat(USER, **fields)]
+        before = {"model": b.model_id, "messages": USER, "stream": True, "temperature": b.temperature,
+                  "max_tokens": b.max_tokens, **b.extra_body, **fields}  # the body as it was built before
+        assert None not in before.values(), name
+        sent = fake.requests[-1]
+        assert sent.content == httpx.Request("POST", sent.url, json=before).content, name
 
 
 @pytest.mark.parametrize("value, seed", [(None, None), ("", None), ("7", 7)])

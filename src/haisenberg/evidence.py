@@ -5,10 +5,11 @@ what it asserts, the evidence for and against it (with where each piece comes fr
 dependencies and a status. Rules in code then settle each status from that record, whatever the model said
 (`settle`). When the rules change nothing and every listed item has an entry, the draft stays the answer;
 otherwise one writer call writes the answer from the settled ledger and the draft. Without a readable ledger,
-on an upstream error or an empty writer reply the draft stays, unchanged. With `evidence.independent`, each
-listed item is also judged in its own call (thinking on, without the draft or the ledger) and settled by the same
-rules; where the two settled statuses differ, the item is not settled: unverified (R-f). Nothing here names a
-subject or holds language data: prompts and trigger words live in config (`evidence`)."""
+on an upstream error, or a writer reply that is empty or cut at its token limit, the draft stays, unchanged. With
+`evidence.independent`, each listed item is also judged in its own call (thinking on, without the draft or the
+ledger) and settled by the same rules; where the two settled statuses differ, the item is not settled: unverified
+(R-f). Nothing here names a subject or holds language data: prompts and trigger words live in config
+(`evidence`)."""
 
 from __future__ import annotations
 
@@ -23,9 +24,9 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .config import Config
-from .llm import LLMClient, UpstreamError, estimate_tokens
+from .llm import LENGTH, LLMClient, UpstreamError, estimate_tokens
 from .stages import CHECK, stage
-from .verifier import _say, complete, fix_arithmetic, run_checkers
+from .verifier import CUT, _say, complete, fix_arithmetic, run_checkers
 
 if TYPE_CHECKING:  # router.py imports this module
     from .router import Route
@@ -418,15 +419,17 @@ class Evidence:
 
     async def _ask(self, messages: list[dict[str, Any]], request: dict[str, Any],
                    stage_name: str) -> tuple[str | None, str]:
-        """(reply, problem): the reply text, or None and why there is none. `stage_name` names the call in an
-        open stage log."""
+        """(reply, problem): the reply text, or None and why there is none; a reply cut at its token limit comes
+        with CUT (a JSON reader reads it as before, a cut object being no object; the writer takes it as no
+        answer). `stage_name` names the call in an open stage log."""
         if not self._fits(messages, request):
             return None, TOO_LONG
         try:
-            return await complete(self.llm, messages, request, stage_name), ""
+            reply, finish = await complete(self.llm, messages, request, stage_name)
         except (UpstreamError, httpx.HTTPError) as e:
             log.error("evidence ledger call failed: %s", e)
             return None, f"failed: {e}"
+        return reply, CUT if finish == LENGTH else ""
 
     async def run(self, turns: list[dict[str, Any]], items: list[tuple[str, str]], draft: str,
                   tools: str, route: Route | None = None) -> AsyncIterator[dict | Settled]:
@@ -492,7 +495,7 @@ class Evidence:
                     {"role": "user", "content": f"Request:\n{question}\n\nSettled ledger:\n"
                                                 f"{render(entries, skipped, gone)}\n\nDraft answer:\n{draft}"}]
         written, problem = await self._ask(messages, self.cfg.writer_request, "writer")
-        answer = (written or "").strip()
+        answer = "" if problem else (written or "").strip()  # a reply cut at its token limit replaces nothing
         if not answer:
             why = f"no answer written ({problem or 'empty reply'})"
             yield _say(f"- {why}; the answer stays as drafted\n")
