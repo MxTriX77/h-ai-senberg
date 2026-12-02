@@ -191,7 +191,8 @@ def test_an_s1_question_is_factual_and_expects_the_sources_of_its_domain(tmp_pat
     records = [record("codata-01", "factual", True, True, False), record("codata-04", "factual", True, False, False)]
     lines = route.report(records, [light, avogadro], ["science"], ["physics"]).splitlines()  # a store of physics
     assert "request_type: 2/2 (100.0 %) agree" in lines
-    assert "sources (domain): 2/2 (100.0 %) agree" in lines  # chemistry is not the store's: sources false agrees
+    # chemistry is not the store's here: a domain grounds only the true side, so that question has no label
+    assert "sources (domain): 1/1 (100.0 %) agree (1 of 2 items labelled)" in lines
     assert "sources (offline_base): 1/2 (50.0 %) agree" in lines
     assert "facts (offline_base): 2/2 (100.0 %) agree" in lines
     assert "science items routed to sources: false (S1): 0/1 (0.0 %)" in lines
@@ -218,12 +219,21 @@ def test_an_ambiguous_format_has_no_request_type_label(tmp_path):
     assert "request_type: 1/1 (100.0 %) agree (1 of 2 items labelled)" in lines
     table = lines[lines.index("request_type: 1/1 (100.0 %) agree (1 of 2 items labelled)") + 1:][:5]
     assert [row.split()[1:] for row in table[1:]] == [["0", "0", "0", "0"]] * 3 + [["0", "0", "0", "1"]]
-    assert "sources (domain): 2/2 (100.0 %) agree" in lines  # physics expects the sources, finance does not
+    # physics expects the sources; finance, not a store domain, grounds no label (a domain is a topic tag)
+    assert "sources (domain): 1/1 (100.0 %) agree (1 of 2 items labelled)" in lines
     assert not any("offline_base" in line for line in lines)  # no item carries the label: no reading, no line
     assert "science items routed to sources: false (S3): 0/0" in lines
     assert "science items routed to sources: false (S5): 0/1 (0.0 %)" in lines
     assert "calculation: true, per set: S3 1/1 (100.0 %), S5 0/1 (0.0 %)" in lines
     assert "disagreements: 0 items" in lines
+
+
+def test_load_refuses_a_file_without_eval_items(tmp_path):
+    for name, text in (("list.yaml", "- a\n- b\n"), ("blank.yaml", ""), ("none.yaml", "items: []\n"),
+                       ("other.yaml", "notes: nothing to score\n")):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match="no eval items"):
+            route.load([tmp_path / name])
 
 
 # --- router scoring: the command ---------------------------------------------------------------------
@@ -373,6 +383,8 @@ def test_older_sets_are_scored_and_holdout_and_monitor_items_left_out(cli, fake,
     assert fake.bodies[1]["messages"][1]["content"].endswith(f"Last message:\n{problem('r-1')['question']}\n")
     assert "science items routed to sources: false (S2): 1/1 (100.0 %)" in out  # the store holds chemistry
     assert "science items routed to sources: false (S3): 1/1 (100.0 %)" in out  # and physics
+    # the S2 problem's rate is shown, but it carries no sources label: the reading holds the S3 item alone
+    assert "sources (domain): 0/1 (0.0 %) agree (1 of 2 items labelled)" in out
     assert route.main(["--run-id", "o2", "--items", str(batch.parent), "--items", str(problems),
                        "--category", "chemistry"]) == 0  # an older item's category is its domain
     assert [p.stem for p in (runs / "o2" / "items").glob("*.json")] == ["r-1"]

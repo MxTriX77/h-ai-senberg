@@ -7,8 +7,9 @@ Items: the general schema, and the older sets read as an eval run reads them (ev
 questions with the file's answer target appended, S2 problems and authored batches. The older sets carry no router
 labels, so each item gets the ones its set grounds (`labelled`): S1 questions are factual and answered from records
 of the store (offline_base yes); an authored item's format gives its request type where every item of that format
-is of one type; an older item expects the sources when its domain is one the store holds. A reading is scored over
-the items that carry its label. Held-out and monitor items (a split other than dev, an S2 problem with `holdout:
+is of one type; an older item expects the sources when its domain is one the store holds, and has no `sources`
+label otherwise, nor as an S2 problem (many give every value they need). A reading is scored over the items that
+carry its label. Held-out and monitor items (a split other than dev, an S2 problem with `holdout:
 true`) are left out with a line saying how many: the router prompt is tuned by reading this command's
 disagreements, and those items must never be tuning material.
 Only the router call is made (haisenberg.router), one per item, on the item's earlier turns and prompt, with the
@@ -38,6 +39,8 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from evals import run
 from evals.items import keep
 from evals.measure import _p90
@@ -57,6 +60,10 @@ START_CHARS = 80  # characters of the last message shown with a disagreement
 SET_TYPES = {"S1": "factual"}
 FORMAT_TYPES = {"audit": "audit", "planning": "analytic", "instructions": "analytic"}
 GROUNDED = {"S1": "yes"}  # offline_base: S1's answers come from records of the store (questions.yaml `sources`)
+# `sources` is grounded on its true side only: a domain the store holds expects it, any other domain grounds nothing
+# (a domain is a topic tag: one message can be tagged physics in one batch and everyday in another). The sets whose
+# problems often give every value they need get no `sources` label: the router may rightly see no outside facts.
+SELF_CONTAINED = ("S2",)
 LANG = "en"  # the language of an older item that names none: S1's questions are written in English
 
 
@@ -68,8 +75,8 @@ def half(item_id: str) -> str:
 def labelled(q: dict[str, Any]) -> dict[str, Any]:
     """The item with the labels it is scored on. An item of the general schema carries its own; an item of an older
     set gets `request_type` and `offline_base` where its set grounds them (SET_TYPES, FORMAT_TYPES, GROUNDED; None:
-    no label) and a language. Whether an older item expects the sources follows from its domain and the store
-    (`report`)."""
+    no label) and a language. Whether an older item expects the sources follows from its set, its domain and the
+    store (`report`)."""
     if "category" not in q:
         q.update(request_type=SET_TYPES.get(q["set"]) or FORMAT_TYPES.get(q.get("format")),
                  offline_base=GROUNDED.get(q["set"]), lang=q.get("lang", LANG))
@@ -78,15 +85,21 @@ def labelled(q: dict[str, Any]) -> dict[str, Any]:
 
 def load(paths: list[Path]) -> list[dict[str, Any]]:
     """The items of the given files and folders (of a folder every *.yaml), each file read as an eval run reads it
-    (evals.run.load_file), with their labels; raises ValueError on a bad item, an empty folder or an id that occurs
-    twice."""
+    (evals.run.load_file), with their labels; raises ValueError on a bad item, an empty folder, a file that holds no
+    eval items (or is not a mapping) or an id that occurs twice."""
     files: list[Path] = []
     for path in paths:
         found = sorted(path.glob("*.yaml")) if path.is_dir() else [path]
         if not found:
             raise ValueError(f"{path}: no *.yaml item files")
         files += found
-    items = [labelled(q) for f in files for q in run.load_file(f)]
+    items: list[dict[str, Any]] = []
+    for f in files:
+        data = yaml.safe_load(f.read_text(encoding="utf-8"))
+        loaded = run.load_file(f) if isinstance(data, dict) else []  # load_file reads a mapping only
+        if not loaded:
+            raise ValueError(f"{f}: no eval items")
+        items += [labelled(q) for q in loaded]
     if dupes := sorted(i for i, n in Counter(q["id"] for q in items).items() if n > 1):
         raise ValueError(f"duplicate ids {dupes}")
     return items
@@ -162,8 +175,9 @@ def report(records: list[dict[str, Any]], items: list[dict[str, Any]], science: 
     tokens; each reading over the items that carry its label (when that is not every item, its line ends with how
     many do; a reading no item carries is left out): `request_type` with its confusion table; `sources` against a
     general item's category (`science`: the science categories), against an older item's domain (`domains`: the
-    store's) and against `offline_base`; `facts` against `offline_base`; the science items routed away from the
-    sources, the general ones (by category) and those of each older set (by domain); the share routed to
+    store's; only an item of a store domain expects true, no item expects false) and against `offline_base`; `facts`
+    against `offline_base`; the science items routed away from the sources, the general ones (by category) and those
+    of each older set (by domain; for a SELF_CONTAINED set a plain rate, not a reading); the share routed to
     `calculation` per category and per older set; every disagreement."""
     by_id = {q["id"]: q for q in items}
     falls = Counter(r["route"]["fallback"] for r in records if r["route"]["fallback"])
@@ -182,8 +196,8 @@ def report(records: list[dict[str, Any]], items: list[dict[str, Any]], science: 
     readings = [  # (name, the route's field, what the item's labels expect of it; None: the item has no such label)
         ("request_type", "request_type", lambda q: q["request_type"]),
         ("sources (category)", "sources", lambda q: q["category"] in science if "category" in q else None),
-        ("sources (domain)", "sources",
-         lambda q: None if "category" in q or q.get("domain") is None else q["domain"] in domains),
+        ("sources (domain)", "sources",  # true for a store domain; no label otherwise, nor in SELF_CONTAINED sets
+         lambda q: None if "category" in q or q["set"] in SELF_CONTAINED or q.get("domain") not in domains else True),
         ("sources (offline_base)", "sources",
          lambda q: None if q["offline_base"] is None else q["offline_base"] in SOURCES_EXPECTED),
         ("facts (offline_base)", "facts", lambda q: None if q["offline_base"] is None else q["offline_base"] != "n/a"),
