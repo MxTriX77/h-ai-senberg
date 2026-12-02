@@ -1897,6 +1897,9 @@ def test_hours_and_labelled_lines_still_checked(draft, expected):
     "2x = 10", "x + 5 = 12", "3a + 2b = 7", "y = 3x + 2", "n = 4",
     "2x(3 + 1) = 16", "2x (3 + 1) = 16", "3y(2 - 1) = 3",  # a letter glued to the digit before a bracket
     "3x + 10x = 26\n13x = 26",  # the result ends at its line: "26", not "26\n13" with a unit "x" after it
+    "5t + 3t = 16 m, so t = 2 s", "3x + 10x = 26 i.e. x = 2",  # the result's unit is not the terms' letter
+    "3х + 2 = 11", "3х + 10х − 10 = 16",  # the Cyrillic х of Russian algebra
+    r"$C = 2\pi r = 2\pi \times 3 = 18.85$", r"\(C = 2\pi r = 2\pi \times 3 = 18.85\)",  # main: "fixed" to 6.00
 ])
 def test_algebra_left_alone(draft):
     for latex in (False, True):
@@ -1913,6 +1916,7 @@ def test_algebra_left_alone(draft):
     ("12V - 5V = 6 V", "12V - 5V = 7 V"),  # a one-letter unit without its space, in every term and after the result
     ("2 x (3 + 1) = 9", "2 x (3 + 1) = 8"),  # x with a space before it: a times sign, as before
     ("2 × (3 + 1) = 9", "2 × (3 + 1) = 8"),
+    ("4h / 8h × 100 = 60%", "4h / 8h × 100 = 50%"),  # % is a unit of the result
 ])
 def test_units_still_fixed_beside_the_algebra_guard(draft, expected):
     for latex in (False, True):
@@ -2008,6 +2012,12 @@ def test_fix_not_carried(draft, asked, task, why):
     out, trace, applied = carried(draft, asked, task)
     assert out == fixed and all(f["carried"] == 0 for f in applied)
     assert all(t.startswith(why) for t in trace) and bool(trace) is bool(why)
+
+
+def test_no_carry_into_a_result_the_check_does_not_read():  # the algebra guard leaves "3x + … = 15" unread
+    out, trace, applied = carried("First 2 × 8 = 15. Then 3x + 10x - 10 = 15, so 13x = 25. Total 15 + 4 = 19.")
+    assert out == "First 2 × 8 = 16. Then 3x + 10x - 10 = 15, so 13x = 25. Total 16 + 4 = 19."
+    assert applied[0]["carried"] == 1 and trace == ["> carried: 15 → 16 (after the fix of 2 * 8 = 15)"]
 
 
 @pytest.mark.anyio

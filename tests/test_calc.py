@@ -25,6 +25,8 @@ from haisenberg.calc import CalcError, computations, converted, evaluate, find_a
     ("0,0500 × 56,08", 2.804),
     ("\\frac{2.10}{2.609} \\times 100", 80.49),
     ("2 * pi", 2 * math.pi),
+    ("2\\pi \\times 3", 6 * math.pi),  # pi after a number is a factor
+    ("2 pi * 3", 6 * math.pi),
     ("10^{-3} \\cdot 5", 0.005),
 ])
 def test_evaluate(expression, value):
@@ -152,6 +154,8 @@ def test_list_markers_are_not_signs(text, value):
     ("2x(3 + 1) = 16", set()),
     ("12V - 5V = 7V", {7}),  # a one-letter unit in every term and after the result
     ("2 x (3 + 1) = 8", {8}),
+    ("5t + 3t = 16 m", set()),  # the result's unit is not the terms' letter
+    ("2 pi × 3", set()),  # pi is a factor, not a unit dropped (was 6)
 ])
 def test_computations(text, values):
     assert {round(v, 6) for v in computations(text, decimal_comma="0,5" in text)} == values
@@ -234,6 +238,9 @@ def test_whole_left_sides_read(text, expression, value):
     "3x + 10x = 26", "2 × 3x = 12", "2x^2 + 3x = 14", "(2 + 3)x = 15",  # the result carries no unit
     "2x + 4 = 6x",  # a unit after the result, but not in every term
     "2x = 10", "x + 5 = 12", "3a + 2b = 7", "y = 3x + 2", "n = 4",
+    "5t + 3t = 16 m, so t = 2 s", "3x + 10x = 26 i.e. x = 2",  # the result's unit is not the terms' letter
+    "3х + 2 = 11", "3х + 10х − 10 = 16",  # the Cyrillic х of Russian algebra
+    r"$C = 2\pi r = 2\pi \times 3 = 18.85$", "2 pi × 3 = 18.85",  # pi is a factor, not a unit (was "fixed" to 6)
 ])
 def test_algebra_not_found(text):
     assert found(text) == []
@@ -249,6 +256,9 @@ def test_algebra_not_found(text):
     ("2 x (3 + 1) = 8", "2*(3 + 1)", 8),  # x with a space before it, or between digits: a times sign, as before
     ("2x3 = 6", "2*3", 6),
     ("2 × (3 + 1) = 8", "2 * (3 + 1)", 8),
+    ("3х + 8х = 11х", "3х + 8х", 11),
+    ("12V × 2A = 24 W", "12V * 2A", 24),  # a product: its result's unit may be another one
+    ("4h / 8h × 100 = 60%", "4h / 8h * 100", 50),  # % is a unit of the result
 ])
 def test_letters_that_are_not_unknowns_still_read(text, expression, value):
     (a,) = find_arithmetic(text)

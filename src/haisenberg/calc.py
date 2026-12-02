@@ -44,7 +44,8 @@ def normalize(expression: str, decimal_comma: bool = False) -> str:
     """Typographic and LaTeX arithmetic as Python syntax (units are not handled here). Digits grouped in
     threes with spaces (20 000, 2\\,450) are one number. A comma between digits is a decimal comma, except
     before exactly three digits (1,900) unless `decimal_comma`. An `x` between numbers is a times sign, except one
-    written right after a digit and before a bracket (`2x(3 + 1)`, `2x (3 + 1)`: an unknown)."""
+    written right after a digit and before a bracket (`2x(3 + 1)`, `2x (3 + 1)`: an unknown). `pi` or `\\pi` after a
+    number or bracket is a factor (`2\\pi r`: `2*pi r`), not a unit."""
     s = expression.strip().replace("{,}", ",")  # LaTeX decimal comma: 1{,}20
     s = re.sub(r"\\(?:left|right)\b", "", s)
     for _ in range(3):  # nested \frac and \sqrt
@@ -52,6 +53,7 @@ def normalize(expression: str, decimal_comma: bool = False) -> str:
         s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"sqrt(\1)", s)
     s = re.sub(r"\\(?:times|cdot)", "*", s).replace("\\div", "/").replace("\\%", "%").replace("\\pi", "pi")
     s = re.sub(r"\\[,;:! ]", " ", s)
+    s = re.sub(r"(?<=[\d)])\s*pi(?![A-Za-z])", "*pi", s)  # 2\pi r, 2 pi × 3: a factor, not a unit
     s = re.sub(r"(?<![\d.,])\d{1,3}(?:[ \xa0  ]\d{3})+(?!\d)", lambda m: re.sub(r"\D", "", m[0]), s)  # 20 000
     s = re.sub(r"([\d)\]])\s*([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)", lambda m: f"{m[1]}^({m[2].translate(_SUP)})", s)
     s = re.sub(r"√\s*\(", "sqrt(", s)
@@ -155,18 +157,20 @@ def _mixed_units(expression: str) -> bool:
     return len(set(bases)) < len(bases)
 
 
-_GLUED = re.compile(r"[\d)]([A-Za-z])(?![A-Za-z])")  # 3x, 13x, (2 + 3)x, 12V: one Latin letter right after a number
-_LONE = re.compile(r"[\d)]\s?([A-Za-z])(?![A-Za-z])")  # ... or after one space (5 m)
+_UNKNOWN = "A-Za-zхХуУ"  # letters that can be an unknown: Latin, and the Cyrillic х and у of Russian algebra
+_GLUED = re.compile(rf"[\d)]([{_UNKNOWN}])(?![A-Za-zА-Яа-яЁё])")  # 3x, 13x, (2 + 3)x, 3х, 12V: right after a number
+_LONE = re.compile(rf"[\d)]\s?([{_UNKNOWN}])(?![A-Za-zА-Яа-яЁё])")  # ... or after one space (5 m)
 _RESULT_NUMBER = re.compile(r"[-−]?(?:[\d.,]|[^\S\r\n])*\d")  # a stated result (1 000 too), never across a line break
-_RESULT_UNIT = re.compile(r"[A-Za-zА-Яа-яЁёµμΩ°]|[ \t\xa0][A-Za-zµμΩ](?![A-Za-zА-Яа-яЁё])")  # = 13x, = 7V, = 3.5 W
+_RESULT_UNIT = re.compile(  # the unit right after a stated result: = 60%, = 13x, = 7V, = 3.5 W
+    r"[ \t\xa0]?\\?(%)|([A-Za-zА-Яа-яЁёµμΩ°]+)|[ \t\xa0]([A-Za-zµμΩ])(?![A-Za-zА-Яа-яЁё])")
 _UNKNOWN_BEFORE = re.compile(  # a letter as an operand before a bracket: 2^x (2 + 1/2), x (…), 2y (…); not 5 g (…)
-    r"(?:^|[-+*/(]\s*|\d)[A-Za-z]\s*$")
+    rf"(?:^|[-+*/(]\s*|\d)[{_UNKNOWN}]\s*$")
 
 
 def _sums(expression: str) -> list[list[str]]:
-    """The terms of every sum or difference in the expression: one list per bracket and one for the whole, each
-    term with the text of its own brackets (`(12V - 5V) * 2`: `['12V ', ' 5V']` and `['(12V  5V) * 2']`). A + or -
-    after an operator, an opening bracket or nothing is a sign, not an operator."""
+    """The terms of every sum or difference in the expression: one list per bracket and one for the whole, last,
+    each term with the text of its own brackets (`(12V - 5V) * 2`: `['12V ', ' 5V']` and `['(12V  5V) * 2']`). A + or
+    - after an operator, an opening bracket or nothing is a sign, not an operator."""
     done, levels, last = [], [[""]], ""
     for ch in expression:
         if ch in "+-" and (last.isalnum() or last in (")", "%", "°")):
@@ -180,24 +184,33 @@ def _sums(expression: str) -> list[list[str]]:
                 levels.append([""])
         if not ch.isspace():
             last = ch
-    return done + levels
+    return done + levels[::-1]
 
 
-def _has_unit(text: str, at: int) -> bool:
-    """The stated result that starts at `at` has a unit right after it (_RESULT_UNIT)."""
+def _result_unit(text: str, at: int) -> str:
+    """The unit written right after the stated result that starts at `at` (_RESULT_UNIT), or ''."""
     number = _RESULT_NUMBER.match(text, at)
-    return bool(number and _RESULT_UNIT.match(text, number.end()))
+    unit = _RESULT_UNIT.match(text, number.end()) if number else None
+    return next(g for g in unit.groups() if g) if unit else ""
 
 
-def _algebra(expression: str, result_has_unit: bool) -> bool:
-    """A Latin letter right after a number (`3x`, `13x`, `(2 + 3)x`; also a one-letter unit written without its
-    space, `12V`) is an unknown, and the line is algebra the check cannot redo with numbers, unless every sum of the
-    expression has the same such letters in each term and the stated result carries a unit too (`12V - 5V = 7V`,
-    `3x + 10x = 13x`): `3x + 10x - 10 = 16`, `2x + 5 = 12`, `3x + 10x = 26` and `2 * 3x = 12` are algebra."""
+def _algebra(expression: str, result_unit: str) -> bool:
+    """A Latin letter, or the Cyrillic х or у, right after a number (`3x`, `13x`, `(2 + 3)x`, `3х`; also a one-letter
+    unit written without its space, `12V`) is an unknown, and the line is algebra the check cannot redo with numbers,
+    unless every sum of the expression has the same such letters in each term and the stated result has a unit
+    (`result_unit`), one of those letters when the whole expression is a sum (`12V - 5V = 7 V`, `3x + 10x = 13x`,
+    `4h / 8h × 100 = 50%`): `3x + 10x - 10 = 16`, `2x + 5 = 12`, `3x + 10x = 26`, `2 * 3x = 12` and
+    `5t + 3t = 16 m` are algebra."""
     s = re.sub(r"(?<=\d)[eE][-+]?\d+", "", expression)  # 1.6e-19: no letter
     if not _GLUED.search(s):
         return False
-    return not result_has_unit or any(len({frozenset(_LONE.findall(t)) for t in terms}) > 1 for terms in _sums(s))
+    if not result_unit:
+        return True
+    sums = _sums(s)
+    if any(len({frozenset(_LONE.findall(t)) for t in terms}) > 1 for terms in sums):
+        return True
+    whole = sums[-1]  # the terms of the whole expression
+    return len(whole) > 1 and result_unit not in _LONE.findall(whole[0])
 
 
 _LATEX_DELIMITERS = re.compile(r"\\[()\[\]]|\$")
@@ -302,7 +315,7 @@ def find_arithmetic(text: str, decimal_comma: bool = False, strict: bool = True,
             continue  # "= 377{,}1" (LaTeX decimal comma: not read as one number here)
         if _NEXT_OP.match(text, at + number_end) and not _SCI_AFTER.match(text, at + number_end):
             continue  # "= 2 × 3", "= 0.0500 L × 1.50": the right side is an expression, not a result
-        if _algebra(expression, _has_unit(text, at)):
+        if _algebra(expression, _result_unit(text, at)):
             continue  # "3x + 10x - 10 = 16": x is an unknown, not a unit
         as_percent = bool(_AS_PERCENT.search(expression))
         core = _AS_PERCENT.sub("", expression) if as_percent else expression
@@ -326,7 +339,7 @@ def computations(text: str, decimal_comma: bool = False) -> list[float]:
     values, s = [], normalize(text, decimal_comma)
     for m in _ANY_EXPR.finditer(s):
         sign = _RESULT_SIGN.match(s, m.end())
-        if _algebra(m.group(), bool(sign) and _has_unit(s, sign.end())):
+        if _algebra(m.group(), _result_unit(s, sign.end()) if sign else ""):
             continue  # "3x + 10x - 10 = 16": x is an unknown, not a unit
         for percent_is_fraction in (True, False):
             try:

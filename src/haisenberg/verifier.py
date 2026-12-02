@@ -545,6 +545,9 @@ def _unit_at(text: str, end: int) -> str:
     return m[1] if m and m[1].lower() not in STOPWORDS else ""
 
 
+_AFTER_SIGN = re.compile(r"=[ \t]*(?:\\[,;! ]|\$)?[ \t]*\{?[ \t]*[-−]?$")  # a number right after "=": a stated result
+
+
 def carry_forward(draft: str, fixes: list[dict[str, str]], request: str, task: str = "",
                   strict: bool = True, latex: bool = False) -> tuple[str, list[str]]:
     """(the draft with the old value of each applied arithmetic fix replaced by the fixed one wherever the draft
@@ -552,7 +555,8 @@ def carry_forward(draft: str, fixes: list[dict[str, str]], request: str, task: s
     written number (see _number_spans), a % sign is after both or neither, it has the fixed result's unit word (a
     unit there, the same word here) or is a bare input of a written computation (`=` after it on its line: later
     computations write their inputs bare), it is not the stated result of a computation (that follows from its own
-    left side) and, with the `task`, it is not quoted from it (see quoted). A bare number in prose or one with
+    left side), nor any number written right after `=`, read as arithmetic or not (`3x + 10x - 10 = 15`), and,
+    with the `task`, it is not quoted from it (see quoted). A bare number in prose or one with
     another unit (`7 days`, `Table 4`) may be another quantity: never carried. Nothing is carried for a fix whose
     old value the request writes (it may be given data), an old value fixed to two values, or one that another
     computation of the draft also gives (within rounding). Sets `carried` (the occurrences replaced) on every fix."""
@@ -586,7 +590,8 @@ def carry_forward(draft: str, fixes: list[dict[str, str]], request: str, task: s
         unit = _unit_at(draft, at)
         for s, e in _number_spans(draft, old):
             other = _unit_at(draft, e)
-            if (s >= at and s not in results and (s, e) not in spans and not (mask and all(mask[s:e]))
+            if (s >= at and s not in results and not _AFTER_SIGN.search(draft, max(0, s - 16), s)
+                    and (s, e) not in spans and not (mask and all(mask[s:e]))
                     and (unit == "%") == (other == "%")
                     and ((unit and unit == other) or (not other and "=" in draft[e : _line_end(draft, e)]))):
                 spans[s, e] = new
