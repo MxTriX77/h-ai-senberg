@@ -53,12 +53,12 @@ def knowledge(cfg):
 
 def test_every_layer_has_a_name_and_the_shipped_suite_has_them_on(shipped):
     names = [layer.name for layer in layers.registry(shipped)]
-    assert names == ["system_prompt", "tool_prompt", *TOOL_LAYERS, "thinking_budget", "text_tool_calls",
+    assert names == ["router", "route_apply", "system_prompt", "tool_prompt", *TOOL_LAYERS, "thinking_budget", "text_tool_calls",
                      "answer_retry", "written_calculations", "weak_hit_filter", "arithmetic", "carry_forward",
                      "checker.element_balance", "claims_any_script", "claims_in_tables", "computation_needs_arithmetic",
                      "record_check", "judge", "research", "support_quotes", "judge_all_sources", "research_values_first",
                      "review", "ledger", "writer", "independent", "cite_stripping"]
-    off = {"independent", "checker.element_balance",  # and six that wait for their A/B:
+    off = {"router", "route_apply", "independent", "checker.element_balance",  # and six that wait for their A/B:
            "claims_any_script", "claims_in_tables", "computation_needs_arithmetic", "support_quotes",
            "judge_all_sources", "research_values_first"}
     assert on(shipped) == set(names) - off

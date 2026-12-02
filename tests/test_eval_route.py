@@ -1,0 +1,232 @@
+"""The router in the eval tools (eval-runner "Route in the item log", "Router scoring"; app-config "Routing
+section"): its two layers, the route in the item log, and `evals.route`, which scores the router alone."""
+
+import json
+import shutil
+
+import httpx
+import pytest
+import yaml
+
+import evals.route as route
+import evals.run as run
+from conftest import REPO, content
+from evals import layers
+from evals.bare import Bare
+from evals.run import load_modes, prepare, read_logs, run_eval, run_one
+from general_items import item, ready, write_items
+from haisenberg.agent import Agent
+from haisenberg.config import load_config
+from haisenberg.tools import Knowledge
+from test_eval_layers import ENV, TURNS, bare_body, no_backend
+
+FACTUAL = '{"request_type": "factual", "facts": true, "sources": false, "calculation": false}'
+ROUTE = {"request_type": "factual", "facts": True, "sources": False, "calculation": False, "fallback": None}
+
+
+@pytest.fixture
+def shipped(tmp_path, built_store, monkeypatch):
+    """The shipped config as an eval run loads it, with the fixture store as its knowledge store."""
+    for name in ENV:
+        monkeypatch.delenv(name, raising=False)
+    dest = tmp_path / "config" / "config.yaml"
+    dest.parent.mkdir(parents=True)
+    shutil.copy(REPO / "config" / "config.yaml", dest)
+    cfg = load_config(dest)
+    cfg.model_backend.wait_s = 0
+    cfg.retrieval.stores["encyclopedia"].path = built_store
+    cfg.verifier.checkers = []
+    return cfg
+
+
+# --- the layers --------------------------------------------------------------------------------------
+
+
+def test_the_router_layers_come_first_and_ship_off(shipped):
+    reg = layers.registry(shipped)
+    assert [layer.name for layer in reg[:2]] == ["router", "route_apply"]
+    assert (reg[0].switch, reg[1].switch, reg[1].needs) == ("routing.enabled", "routing.apply", (("router",),))
+    state = layers.switches(shipped)
+    assert state["router"] is False and state["route_apply"] is False
+    row = {line.split()[0]: line.split() for line in layers.table(shipped).splitlines()[1:]}
+    assert row["router"][1] == "off" and row["route_apply"][1:4] == ["off", "routing.apply", "router"]
+
+
+def test_route_apply_needs_the_router(shipped):
+    for base in (layers.CONFIG, layers.BARE):
+        with pytest.raises(ValueError, match="route_apply needs router"):
+            layers.apply_arm(shipped, base, plus=["route_apply"])
+    assert shipped.routing.enabled is False and shipped.routing.apply is False  # a refused arm changes nothing
+    name, _ = layers.apply_arm(shipped, layers.CONFIG, plus=["router", "route_apply"])
+    assert name == "config-plus-router+route_apply" and shipped.routing.enabled and shipped.routing.apply
+    assert layers.effective(shipped, Knowledge.open(shipped))["route_apply"]
+
+
+@pytest.mark.anyio
+async def test_bare_plus_router_is_the_router_call_and_the_bare_request(shipped, fake):
+    prepare(shipped, load_modes(), "bare")
+    q = ready(item("facts-dev-001", turns=TURNS, prompt="And Kilimanjaro?"))
+    bare, bare_log = await bare_body(shipped, fake, q, [content("5,895 m.")])
+    mode, _ = prepare(shipped, load_modes(), "bare", plus=["router"])
+    k = Knowledge.open(shipped)
+    assert mode == "bare-plus-router" and layers.runtime_problems(shipped, k) == []
+    fake.scripts = [[content(FACTUAL)], [content("5,895 m.")]]
+    log = await run_one(Agent(shipped, fake.client(shipped.model_backend), k), q, mode, shipped.evals)
+    router_call, reasoner = fake.bodies[1:]
+    assert reasoner == bare and len(fake.requests) == 3  # the router call, then exactly the bare request
+    assert router_call["messages"][1]["content"].endswith("Last message:\nAnd Kilimanjaro?\n")
+    assert "tools" not in router_call and router_call["max_tokens"] == shipped.routing.request["max_tokens"]
+    assert log["answer"] == bare_log["answer"] and log["route"] == ROUTE
+    assert [s["stage"] for s in log["stages"]] == ["router", "reasoner"]
+
+
+# --- the item log ------------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_the_item_log_holds_the_route(shipped, fake, tmp_path):
+    q = ready(item("facts-dev-001", prompt="When was the Eiffel Tower built?"))
+    k = Knowledge.open(shipped)
+    shipped.routing.enabled = True
+    fake.scripts, fake.chunks = [[content(FACTUAL)]], [content("In 1889.")]
+    await run_eval(Agent(shipped, fake.client(shipped.model_backend), k), [q], tmp_path / "on", settings=shipped.evals)
+    log = read_logs(tmp_path / "on")[0]
+    assert log["route"] == ROUTE
+    assert [(s["stage"], s["kind"]) for s in log["stages"]][:2] == [("router", "model"), ("reasoner", "model")]
+    shipped.routing.enabled = False
+    await run_eval(Agent(shipped, fake.client(shipped.model_backend), k), [q], tmp_path / "off", settings=shipped.evals)
+    off = read_logs(tmp_path / "off")[0]
+    assert off["route"] is None and "router" not in [s["stage"] for s in off["stages"]]
+    await run_eval(Bare(shipped, fake.client(shipped.model_backend)), [q], tmp_path / "bare", "bare")
+    assert read_logs(tmp_path / "bare")[0]["route"] is None
+
+
+# --- router scoring: the report ----------------------------------------------------------------------
+
+
+def record(iid, request_type, facts, sources, calculation, fallback=None, seconds=0.5):
+    return {"id": iid, "route": {"request_type": request_type, "facts": facts, "sources": sources,
+                                 "calculation": calculation, "fallback": fallback},
+            "seconds": seconds, "prompt_tokens": 600, "completion_tokens": 30}
+
+
+def test_the_report_scores_against_the_labels():
+    items = [ready(item("science-dev-001", request_type="factual", offline_base="yes",
+                        prompt="What is the boiling point of ethanol at sea level?")),
+             ready(item("conversation-dev-001", request_type="chat", offline_base="n/a", prompt="Hi there!")),
+             ready(item("reasoning-dev-001"))]  # analytic, offline_base n/a
+    records = [record("science-dev-001", "factual", True, False, False),
+               record("conversation-dev-001", "chat", False, False, False, seconds=0.3),
+               record("reasoning-dev-001", "analytic", True, True, True, "no JSON object", seconds=1.0)]
+    text = route.report(records, items, ["science", "procedure"])
+    lines = text.splitlines()
+    assert lines[:6] == ["router: 3 items", "fallbacks: 1", "  no JSON object: 1",
+                         "seconds per call: median 0.50, p90 1.00", "median prompt tokens: 600",
+                         "median completion tokens: 30"]
+    assert "request_type: 3/3 (100.0 %) agree" in lines
+    table = lines[lines.index("request_type: 3/3 (100.0 %) agree") + 1:][:5]
+    assert table[0].split() == ["label", "\\", "route", "chat", "factual", "analytic", "audit"]
+    assert [row.split() for row in table[1:]] == [["chat", "1", "0", "0", "0"], ["factual", "0", "1", "0", "0"],
+                                                  ["analytic", "0", "0", "1", "0"], ["audit", "0", "0", "0", "0"]]
+    assert "sources (category): 1/3 (33.3 %) agree" in lines and "sources (offline_base): 1/3 (33.3 %) agree" in lines
+    assert "facts (offline_base): 2/3 (66.7 %) agree" in lines
+    assert "science items routed to sources: false: 1/1 (100.0 %)" in lines
+    assert "calculation: true, per category: conversation 0/1 (0.0 %), reasoning 1/1 (100.0 %), science 0/1 (0.0 %)" \
+        in lines
+    assert "disagreements: 2 items" in lines
+    wrong = lines[lines.index("disagreements: 2 items") + 1:]
+    assert wrong[0].startswith("  science-dev-001  label: science, factual, offline_base yes  route: factual, facts yes,"
+                               " sources no, calculation no  differs: sources (category); sources (offline_base)")
+    assert wrong[0].endswith('"What is the boiling point of ethanol at sea level?"')
+    assert "differs: sources (category); sources (offline_base); facts (offline_base)" in wrong[1]
+    assert "(fallback: no JSON object)" in wrong[1] and len(wrong) == 2  # the chat item agrees on every reading
+
+
+def test_half_is_fixed_by_the_id():
+    ids = [f"x-dev-{n:03}" for n in range(40)]
+    assert [route.half(i) for i in ids] == [route.half(i) for i in ids] and set(map(route.half, ids)) == {"a", "b"}
+
+
+# --- router scoring: the command ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def cli(tmp_path, built_store, fake, monkeypatch):
+    """`evals.route.main` against the fake upstream: a temp config and data folder with the fixture store."""
+    for name in ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MODELS_DIR", str(tmp_path / "no-models"))  # never hash a real model file for a manifest
+    config = tmp_path / "project" / "config" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    shutil.copy(REPO / "config" / "config.yaml", config)
+    data = tmp_path / "data"
+    data.mkdir()
+    shutil.copy(built_store, data / "encyclopedia_fts.db")
+    monkeypatch.setenv("HAISENBERG_CONFIG", str(config))
+    monkeypatch.setenv("DATA_DIR", str(data))
+    monkeypatch.setattr(run, "NVIDIA_SMI", ["no-such-nvidia-smi-here"])
+    monkeypatch.setattr(httpx, "get", no_backend)
+
+    def client(backend):
+        backend.wait_s = 0
+        return fake.client(backend)
+
+    monkeypatch.setattr(route, "LLMClient", client)
+    items = write_items(tmp_path / "items" / "general.yaml",
+                        item("science-dev-001", request_type="factual", offline_base="yes", prompt="Ethanol bp?"),
+                        item("conversation-dev-001", request_type="chat", turns=TURNS, prompt="Thanks!"),
+                        *(item(f"reasoning-dev-{n:03}") for n in range(2, 9)))
+    return data / "evals", items, config
+
+
+USAGE = {"choices": [], "usage": {"prompt_tokens": 640, "completion_tokens": 28}}
+
+
+def report_of(out):
+    return out[out.index("router: "):]
+
+
+def test_scoring_run_records_and_resumes(cli, fake, capsys):
+    runs, items, config = cli
+    fake.chunks = [content(FACTUAL), USAGE]
+    assert route.main(["--run-id", "r1", "--items", str(items), "--ids", "science-dev-001,conversation-dev-001"]) == 0
+    first = report_of(capsys.readouterr().out)
+    assert len(fake.requests) == 2 and all("tools" not in b for b in fake.bodies)
+    assert all(b["stream_options"] == {"include_usage": True} for b in fake.bodies)  # evals.request: token counts
+    assert "Subject areas: chemistry, physics." in fake.bodies[0]["messages"][0]["content"]  # {sources} from the store
+    assert fake.bodies[1]["messages"][1]["content"].startswith("Earlier turns:\nuser: Aconcagua?\n\nassistant: About")
+    man = json.loads((runs / "r1" / "manifest.json").read_text(encoding="utf-8"))
+    assert man["mode"] == "route" and man["layers"]["router"] is False  # scored whatever routing.enabled says
+    rec = json.loads((runs / "r1" / "items" / "science-dev-001.json").read_text(encoding="utf-8"))
+    assert rec["id"] == "science-dev-001" and rec["route"] == ROUTE and rec["seconds"] >= 0
+    assert (rec["prompt_tokens"], rec["completion_tokens"]) == (640, 28)
+    assert "science items routed to sources: false: 1/1 (100.0 %)" in first
+    assert route.main(["--run-id", "r1", "--items", str(items), "--ids", "science-dev-001,conversation-dev-001"]) == 0
+    out = capsys.readouterr().out
+    assert len(fake.requests) == 2 and "2 items already done" in out and report_of(out) == first  # no call made
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data["routing"]["prompt"] = "Sort the message. Sources:\n{sources}\nReply with JSON."
+    config.write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert route.main(["--run-id", "r1", "--items", str(items), "--ids", "science-dev-001"]) == 1
+    assert "differs from its manifest in config_sha256" in capsys.readouterr().err and len(fake.requests) == 2
+
+
+def test_scoring_halves_are_fixed_and_disjoint(cli, fake):
+    runs, items, _ = cli
+    fake.chunks = [content(FACTUAL)]
+    picked = {}
+    for run_id, which in (("a1", "a"), ("a2", "a"), ("b1", "b")):
+        assert route.main(["--run-id", run_id, "--items", str(items), "--half", which]) == 0
+        picked[run_id] = {p.stem for p in (runs / run_id / "items").glob("*.json")}
+    every = {it["id"] for it in yaml.safe_load(items.read_text(encoding="utf-8"))["items"]}
+    assert picked["a1"] == picked["a2"] and picked["a1"] and picked["b1"]
+    assert not picked["a1"] & picked["b1"] and picked["a1"] | picked["b1"] == every
+    assert all(route.half(i) == "a" for i in picked["a1"])
+
+
+def test_scoring_refuses_items_of_another_schema(cli, fake, tmp_path, capsys):
+    other = tmp_path / "authored.yaml"
+    other.write_text(yaml.safe_dump({"items": [{"id": "s3-01", "set": "S3", "split": "dev", "prompt": "x"}]}),
+                     encoding="utf-8")
+    assert route.main(["--run-id", "x1", "--items", str(other)]) == 1
+    assert "not items of the general schema" in capsys.readouterr().err and not fake.requests
