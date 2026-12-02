@@ -107,8 +107,11 @@ def test_an_uncased_script_counts_each_letter():
 def test_tool_calls_tool_json_and_content_parts():
     call = {"role": "assistant", "content": None, "tool_calls": [
         {"id": "c1", "type": "function", "function": {"name": "calculate", "arguments": '{"expressions": ["2*3"]}'}}]}
-    # calculate: 9 letters; the arguments: e x p r e s s i o n s and one space = 12 at 2.0, 12 other characters
-    assert safe_tokens([call], 2.0) == 5 + 6 + 12 + PER_MESSAGE
+    # calculate: 9 letters; the arguments: e x p r e s s i o n s and one space = 12 at 2.0, 12 other characters;
+    # the allowance for the message and for the call (its markup is in no text)
+    assert safe_tokens([call], 2.0) == 5 + 6 + 12 + 2 * PER_MESSAGE
+    two = {**call, "tool_calls": call["tool_calls"] * 2}
+    assert safe_tokens([two], 2.0) == 21 + 24 + 3 * PER_MESSAGE  # 42 letters and spaces at 2.0, 24 marks
     assert safe_tokens([], 2.0, [{"a": "b c"}]) == 3 + 9  # [{"a": "b c"}]: a, b, c and two spaces; 9 marks
     parts = [{"role": "user", "content": [{"type": "text", "text": "ab 12"}, {"type": "image_url"}]}]
     assert safe_tokens(parts, 2.0) == 2 + 2 + PER_MESSAGE
