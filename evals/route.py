@@ -1,8 +1,16 @@
-"""Score the router alone: its route of each general item against the item's labels (eval-runner "Router scoring").
+"""Score the router alone: its route of each item against the item's labels (eval-runner "Router scoring").
 
     uv run python -m evals.route --run-id ID --items PATH [--items PATH ...] [--category C,C] [--request-type T,T]
                                  [--lang L,L] [--ids ID,ID] [--limit N] [--half a|b]
 
+Items: the general schema, and the older sets read as an eval run reads them (evals.run.load_file): S1 fact
+questions with the file's answer target appended, S2 problems and authored batches. The older sets carry no router
+labels, so each item gets the ones its set grounds (`labelled`): S1 questions are factual and answered from records
+of the store (offline_base yes); an authored item's format gives its request type where every item of that format
+is of one type; an older item expects the sources when its domain is one the store holds. A reading is scored over
+the items that carry its label. Held-out and monitor items (a split other than dev, an S2 problem with `holdout:
+true`) are left out with a line saying how many: the router prompt is tuned by reading this command's
+disagreements, and those items must never be tuning material.
 Only the router call is made (haisenberg.router), one per item, on the item's earlier turns and prompt, with the
 configured `routing` section whatever `routing.enabled` says. A run is a folder ${DATA_DIR:-data}/evals/<run-id>/
 with the runner's manifest (evals.run) and one record per item in items/: the route with its fallback reason, the
@@ -26,13 +34,12 @@ import statistics
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from evals import run
-from evals.items import is_general, keep, load_paths
+from evals.items import keep
 from evals.measure import _p90
 from haisenberg import stages
 from haisenberg.config import ConfigError, load_config
@@ -43,6 +50,14 @@ from haisenberg.tools import Knowledge
 MODE = "route"  # the manifest's mode: router calls only
 SOURCES_EXPECTED = ("yes", "likely", "partial")  # offline_base values under which the sources hold the facts
 START_CHARS = 80  # characters of the last message shown with a disagreement
+# The labels of the older sets, where the set grounds them (eval-runner "Router scoring"); an item without one is
+# left out of that reading. Request types follow the router prompt's own definitions of the types: every S1
+# question asks for one fact; an authored format gets a type only when all its items are of that type (factual,
+# descriptive, logic and conversation items, like S2's problems, are of more than one: no label).
+SET_TYPES = {"S1": "factual"}
+FORMAT_TYPES = {"audit": "audit", "planning": "analytic", "instructions": "analytic"}
+GROUNDED = {"S1": "yes"}  # offline_base: S1's answers come from records of the store (questions.yaml `sources`)
+LANG = "en"  # the language of an older item that names none: S1's questions are written in English
 
 
 def half(item_id: str) -> str:
@@ -50,20 +65,54 @@ def half(item_id: str) -> str:
     return "ab"[hashlib.sha256(item_id.encode()).digest()[0] % 2]
 
 
+def labelled(q: dict[str, Any]) -> dict[str, Any]:
+    """The item with the labels it is scored on. An item of the general schema carries its own; an item of an older
+    set gets `request_type` and `offline_base` where its set grounds them (SET_TYPES, FORMAT_TYPES, GROUNDED; None:
+    no label) and a language. Whether an older item expects the sources follows from its domain and the store
+    (`report`)."""
+    if "category" not in q:
+        q.update(request_type=SET_TYPES.get(q["set"]) or FORMAT_TYPES.get(q.get("format")),
+                 offline_base=GROUNDED.get(q["set"]), lang=q.get("lang", LANG))
+    return q
+
+
 def load(paths: list[Path]) -> list[dict[str, Any]]:
-    """The items of the given files and folders (evals.items.load_paths); ValueError for a file of another schema."""
+    """The items of the given files and folders (of a folder every *.yaml), each file read as an eval run reads it
+    (evals.run.load_file), with their labels; raises ValueError on a bad item, an empty folder or an id that occurs
+    twice."""
+    files: list[Path] = []
     for path in paths:
-        for f in sorted(path.glob("*.yaml")) if path.is_dir() else [path]:
-            if not is_general(yaml.safe_load(f.read_text(encoding="utf-8")) or {}):
-                raise ValueError(f"{f}: not items of the general schema (the router is scored on those only)")
-    return load_paths(paths)
+        found = sorted(path.glob("*.yaml")) if path.is_dir() else [path]
+        if not found:
+            raise ValueError(f"{path}: no *.yaml item files")
+        files += found
+    items = [labelled(q) for f in files for q in run.load_file(f)]
+    if dupes := sorted(i for i, n in Counter(q["id"] for q in items).items() if n > 1):
+        raise ValueError(f"duplicate ids {dupes}")
+    return items
+
+
+def tunable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The items the router prompt may be tuned on: none of the split holdout or monitor, no S2 problem marked
+    `holdout`."""
+    return [q for q in items if q.get("split", "dev") == "dev" and not q.get("holdout")]
+
+
+def keep_older(items: list[dict[str, Any]], categories: list[str], request_types: list[str],
+               langs: list[str]) -> list[dict[str, Any]]:
+    """evals.items.keep for the items of the older sets, which it passes: an older item's domain stands for its
+    category and its request type label for its request type (an item without one matches no type)."""
+    return [q for q in items if "category" in q or (
+        (not categories or q.get("domain") in categories)
+        and (not request_types or q["request_type"] in request_types)
+        and (not langs or q["lang"] in langs))]
 
 
 async def route_one(router: Router, q: dict[str, Any]) -> dict[str, Any]:
     """The record of one item: its id, the route, the seconds of the call and its tokens (None without `usage`)."""
     t0 = time.monotonic()
     with stages.recording() as log:
-        route = await router.route([*q["turns"], {"role": "user", "content": q["question"]}])
+        route = await router.route([*q.get("turns", []), {"role": "user", "content": q["question"]}])
     call = next((s for s in log if s["stage"] == STAGE), {})  # none when the call did not fit the context
     return {"id": q["id"], "route": route.item(), "seconds": round(time.monotonic() - t0, 3),
             "prompt_tokens": call.get("prompt_tokens"), "completion_tokens": call.get("completion_tokens")}
@@ -100,12 +149,22 @@ def _share(n: int, total: int) -> str:
     return f"{n}/{total} ({100 * n / total:.1f} %)" if total else f"{n}/0"
 
 
-def report(records: list[dict[str, Any]], items: list[dict[str, Any]], science: list[str]) -> str:
+def _per(rows: list[tuple[dict[str, Any], dict[str, Any]]], group: Callable[[dict[str, Any]], str]) -> str:
+    """The share of the rows routed to `calculation`, per group."""
+    calc, groups = Counter(group(q) for q, r in rows if r["calculation"]), Counter(group(q) for q, _ in rows)
+    return ", ".join(f"{g} {_share(calc[g], k)}" for g, k in sorted(groups.items()))
+
+
+def report(records: list[dict[str, Any]], items: list[dict[str, Any]], science: list[str],
+           domains: Sequence[str] = ()) -> str:
     """The router's agreement with the items' labels, from the records alone: counts and the fallbacks with their
     reasons; then, over the records that are not fallbacks (the router's failures are not its judgments), seconds and
-    tokens; `request_type` with its confusion table; `sources` against the category (`science`: the science
-    categories) and against `offline_base`, and the science items routed away from the sources; `facts` against
-    `offline_base`; the share routed to `calculation` per category; every disagreement."""
+    tokens; each reading over the items that carry its label (when that is not every item, its line ends with how
+    many do; a reading no item carries is left out): `request_type` with its confusion table; `sources` against a
+    general item's category (`science`: the science categories), against an older item's domain (`domains`: the
+    store's) and against `offline_base`; `facts` against `offline_base`; the science items routed away from the
+    sources, the general ones (by category) and those of each older set (by domain); the share routed to
+    `calculation` per category and per older set; every disagreement."""
     by_id = {q["id"]: q for q in items}
     falls = Counter(r["route"]["fallback"] for r in records if r["route"]["fallback"])
     scored = [r for r in records if not r["route"]["fallback"]]
@@ -120,30 +179,47 @@ def report(records: list[dict[str, Any]], items: list[dict[str, Any]], science: 
     for field in ("prompt_tokens", "completion_tokens"):
         values = [r[field] for r in scored if r[field] is not None]
         out.append(f"median {field.replace('_', ' ')}: {statistics.median(values) if values else 'n/a'}")
-    readings = [  # (name, the route's field, what the item's labels expect of it)
+    readings = [  # (name, the route's field, what the item's labels expect of it; None: the item has no such label)
         ("request_type", "request_type", lambda q: q["request_type"]),
-        ("sources (category)", "sources", lambda q: q["category"] in science),
-        ("sources (offline_base)", "sources", lambda q: q["offline_base"] in SOURCES_EXPECTED),
-        ("facts (offline_base)", "facts", lambda q: q["offline_base"] != "n/a"),
+        ("sources (category)", "sources", lambda q: q["category"] in science if "category" in q else None),
+        ("sources (domain)", "sources",
+         lambda q: None if "category" in q or q.get("domain") is None else q["domain"] in domains),
+        ("sources (offline_base)", "sources",
+         lambda q: None if q["offline_base"] is None else q["offline_base"] in SOURCES_EXPECTED),
+        ("facts (offline_base)", "facts", lambda q: None if q["offline_base"] is None else q["offline_base"] != "n/a"),
     ]
     wrong: dict[str, list[str]] = {}
     for name, field, expect in readings:
-        for q, route in rows:
-            if route[field] != expect(q):
+        pairs = [(q, route, expect(q)) for q, route in rows if expect(q) is not None]
+        if not pairs:
+            continue
+        for q, route, want in pairs:
+            if route[field] != want:
                 wrong.setdefault(q["id"], []).append(name)
-        out.append(f"{name}: {_share(sum(route[field] == expect(q) for q, route in rows), n)} agree")
+        some = "" if len(pairs) == n else f" ({len(pairs)} of {n} items labelled)"
+        out.append(f"{name}: {_share(sum(route[field] == want for _, route, want in pairs), len(pairs))} agree{some}")
         if name == "request_type":
-            out += confusion(rows)
-    sci = [route for q, route in rows if q["category"] in science]
-    out.append(f"science items routed to sources: false: {_share(sum(not r['sources'] for r in sci), len(sci))}")
-    calc, cats = Counter(q["category"] for q, r in rows if r["calculation"]), Counter(q["category"] for q, _ in rows)
-    per = ", ".join(f"{c} {_share(calc[c], k)}" for c, k in sorted(cats.items()))
-    out.append(f"calculation: true, per category: {per}")
+            out += confusion([(q, route) for q, route, _ in pairs])
+    general = [(q, route) for q, route in rows if "category" in q]
+    older = [(q, route) for q, route in rows if "category" not in q]
+    if general:
+        sci = [route for q, route in general if q["category"] in science]
+        out.append(f"science items routed to sources: false: {_share(sum(not r['sources'] for r in sci), len(sci))}")
+    for s in sorted({q["set"] for q, _ in older}):  # science: an item of a domain the store holds
+        sci = [route for q, route in older if q["set"] == s and q.get("domain") in domains]
+        out.append(f"science items routed to sources: false ({s}): "
+                   f"{_share(sum(not r['sources'] for r in sci), len(sci))}")
+    if general:
+        out.append(f"calculation: true, per category: {_per(general, lambda q: q['category'])}")
+    if older:
+        out.append(f"calculation: true, per set: {_per(older, lambda q: q['set'])}")
     out.append(f"disagreements: {len(wrong)} items")
     for q, route in rows:
         if q["id"] in wrong:
             start = " ".join(q["question"].split())[:START_CHARS]
-            out.append(f"  {q['id']}  label: {q['category']}, {q['request_type']}, offline_base {q['offline_base']}"
+            group = q["category"] if "category" in q else f"{q['set']} {q.get('domain')}"
+            out.append(f"  {q['id']}  label: {group}, {q['request_type'] or '-'},"  # "-": a label it does not carry
+                       f" offline_base {q['offline_base'] or '-'}"
                        f"  route: {shown(route)}  differs: {'; '.join(wrong[q['id']])}  \"{start}\"")
     return "\n".join(out)
 
@@ -164,12 +240,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-id", required=True, help="run folder under ${DATA_DIR:-data}/evals; an existing run is"
                                                         " resumed: items with a record are skipped")
     parser.add_argument("--items", type=Path, action="append", required=True,
-                        help="items of the general schema: a folder (every *.yaml) or one file (repeatable)")
-    parser.add_argument("--category", help="items of these categories only (comma-separated)")
-    parser.add_argument("--request-type", help="items of these request types only (comma-separated)")
-    parser.add_argument("--lang", help="items in these languages only (comma-separated)")
+                        help="items of the general schema, S1 questions, S2 problems or an authored batch: a folder"
+                             " (every *.yaml) or one file (repeatable)")
+    parser.add_argument("--category", help="items of these categories only (comma-separated); an item of an older set"
+                                           " (S1, S2, authored) by its domain")
+    parser.add_argument("--request-type", help="items of these request types only (comma-separated); an item of an"
+                                               " older set by its label, so one without a label is left out")
+    parser.add_argument("--lang", help="items in these languages only (comma-separated; S1 is English)")
     parser.add_argument("--ids", help="comma-separated item ids")
-    parser.add_argument("--limit", type=int, help="N items, a share of each category in proportion to its size")
+    parser.add_argument("--limit", type=int, help="N items: of general items alone, a share of each category in"
+                                                  " proportion to its size; else taken in turn from each group"
+                                                  " (evals.run.pick)")
     parser.add_argument("--half", choices=("a", "b"), help="one fixed half of the items (by their ids), before --limit")
     args = parser.parse_args(argv)
     if args.ids and args.half:  # an id of the other half would vanish silently
@@ -178,8 +259,13 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config()
         cfg.routing.enabled, cfg.routing.apply = True, False  # the call is made whatever they say: not the identity
         run.prepare(cfg, run.load_modes())  # evals.request (the token counts) as in every eval run
-        items = keep(load(args.items), run._listed(args.category), run._listed(args.request_type),
-                     run._listed(args.lang))
+        loaded = load(args.items)
+        items = tunable(loaded)
+        if len(items) < len(loaded):
+            print(f"{len(loaded) - len(items)} held-out or monitor items left out (never router tuning material)",
+                  flush=True)
+        filters = run._listed(args.category), run._listed(args.request_type), run._listed(args.lang)
+        items = keep_older(keep(items, *filters), *filters)
         items = [q for q in items if args.half in (None, half(q["id"]))]  # before --limit: a limit samples the half
         items = run.pick(items, run._listed(args.ids) or None, args.limit)
         if not items:
@@ -205,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
     records = [json.loads(p.read_text(encoding="utf-8")) for p in paths if p.is_file()]
     print()
     if records:
-        print(report(records, items, cfg.evals.science_categories))
+        print(report(records, items, cfg.evals.science_categories, knowledge.domains))
     print(f"run: {folder}")
     if failed:
         print(f"{failed} router calls failed upstream and have no record: run again with the same --run-id")

@@ -139,6 +139,10 @@ def test_the_report_scores_against_the_labels():
     assert wrong[0].startswith("  science-dev-001  label: science, factual, offline_base yes  route: factual, facts yes,"
                                " sources no, calculation no  differs: sources (category); sources (offline_base)")
     assert wrong[0].endswith('"What is the boiling point of ethanol at sea level?"') and len(wrong) == 1
+    # general items alone report as before the older sets could be scored: no line more, none changed, the store's
+    # domains read for none of them
+    assert len(lines) == 19 and not any("labelled" in line or "(domain)" in line or "per set" in line for line in lines)
+    assert route.report(records, items, ["science", "procedure"], ["chemistry", "physics"]) == text
 
 
 def test_a_report_of_fallbacks_only():
@@ -150,6 +154,76 @@ def test_a_report_of_fallbacks_only():
 def test_half_is_fixed_by_the_id():
     ids = [f"x-dev-{n:03}" for n in range(40)]
     assert [route.half(i) for i in ids] == [route.half(i) for i in ids] and set(map(route.half, ids)) == {"a", "b"}
+
+
+# --- router scoring: the older sets (S1, S2, authored) -----------------------------------------------
+
+
+TARGET = "Finish with exactly this line:\nA1: <answer>"
+S1 = {"sources": {"codata": "CODATA 2022"}, "answer_target": TARGET,
+      "questions": [{"id": "codata-01", "domain": "physics", "source": "codata",
+                     "question": "What is the speed of light in vacuum in m/s?",
+                     "answer": {"number": 299792458, "rel_tol": 0.0001}},
+                    {"id": "codata-04", "domain": "chemistry", "source": "codata",
+                     "question": "What is the value of the Avogadro constant?",
+                     "answer": {"number": 6.02214076e23, "rel_tol": 0.001}}]}
+
+
+def authored(iid, **over):
+    """One authored item (testing/item-format.md) of an S5 batch; keywords replace fields."""
+    return {"id": iid, "set": "S5", "split": "dev", "domain": "physics", "lang": "en", "format": "descriptive",
+            "defect_tags": [], "turns": [], "prompt": "Explain why the sky is blue.", "key": {}} | over
+
+
+def problem(pid, **over):
+    """One S2 reasoning problem (evals/reasoning.yaml); keywords replace fields."""
+    return {"id": pid, "domain": "chemistry", "topic": "stoichiometry", "lang": "en",
+            "question": "10.0 g of hydrogen burns in excess oxygen. What mass of water forms?\nA1: <mass in g>",
+            "parts": [{"label": "A1", "number": 89.4, "rel_tol": 0.01}]} | over
+
+
+def test_an_s1_question_is_factual_and_expects_the_sources_of_its_domain(tmp_path):
+    path = tmp_path / "questions.yaml"
+    path.write_text(yaml.safe_dump(S1), encoding="utf-8")
+    light, avogadro = route.load([path])
+    assert light["question"] == f"What is the speed of light in vacuum in m/s?\n\n{TARGET}"  # as an eval run sends it
+    assert (light["set"], light["request_type"], light["offline_base"], light["lang"]) == ("S1", "factual", "yes", "en")
+    records = [record("codata-01", "factual", True, True, False), record("codata-04", "factual", True, False, False)]
+    lines = route.report(records, [light, avogadro], ["science"], ["physics"]).splitlines()  # a store of physics
+    assert "request_type: 2/2 (100.0 %) agree" in lines
+    assert "sources (domain): 2/2 (100.0 %) agree" in lines  # chemistry is not the store's: sources false agrees
+    assert "sources (offline_base): 1/2 (50.0 %) agree" in lines
+    assert "facts (offline_base): 2/2 (100.0 %) agree" in lines
+    assert "science items routed to sources: false (S1): 0/1 (0.0 %)" in lines
+    assert "calculation: true, per set: S1 0/2 (0.0 %)" in lines
+    assert not any(line.startswith(("sources (category)", "science items routed to sources: false:",
+                                    "calculation: true, per category")) for line in lines)  # no general item
+    wrong = lines[lines.index("disagreements: 1 items") + 1:]
+    assert len(wrong) == 1 and wrong[0].startswith(
+        "  codata-04  label: S1 chemistry, factual, offline_base yes  route: factual, facts yes, sources no,"
+        " calculation no  differs: sources (offline_base)  \"What is the value of the Avogadro constant?")
+    lines = route.report(records, [light, avogadro], ["science"], ["chemistry", "physics"]).splitlines()
+    assert "sources (domain): 1/2 (50.0 %) agree" in lines
+    assert "science items routed to sources: false (S1): 1/2 (50.0 %)" in lines
+
+
+def test_an_ambiguous_format_has_no_request_type_label(tmp_path):
+    batch = write_items(tmp_path / "c99" / "s5.yaml", authored("c99-s5-01"),
+                        authored("c99-s3-01", set="S3", format="audit", domain="finance", prompt="Check this budget."))
+    described, audit = route.load([batch.parent])
+    assert (described["request_type"], audit["request_type"]) == (None, "audit")
+    assert described["offline_base"] is None and audit["offline_base"] is None  # grounded for S1 only
+    records = [record("c99-s5-01", "analytic", True, True, False), record("c99-s3-01", "audit", False, False, True)]
+    lines = route.report(records, [described, audit], ["science"], ["chemistry", "physics"]).splitlines()
+    assert "request_type: 1/1 (100.0 %) agree (1 of 2 items labelled)" in lines
+    table = lines[lines.index("request_type: 1/1 (100.0 %) agree (1 of 2 items labelled)") + 1:][:5]
+    assert [row.split()[1:] for row in table[1:]] == [["0", "0", "0", "0"]] * 3 + [["0", "0", "0", "1"]]
+    assert "sources (domain): 2/2 (100.0 %) agree" in lines  # physics expects the sources, finance does not
+    assert not any("offline_base" in line for line in lines)  # no item carries the label: no reading, no line
+    assert "science items routed to sources: false (S3): 0/0" in lines
+    assert "science items routed to sources: false (S5): 0/1 (0.0 %)" in lines
+    assert "calculation: true, per set: S3 1/1 (100.0 %), S5 0/1 (0.0 %)" in lines
+    assert "disagreements: 0 items" in lines
 
 
 # --- router scoring: the command ---------------------------------------------------------------------
@@ -276,9 +350,29 @@ def test_ids_and_half_do_not_combine(cli, fake, capsys):
     assert "--ids and --half do not combine" in capsys.readouterr().err and not fake.requests
 
 
-def test_scoring_refuses_items_of_another_schema(cli, fake, tmp_path, capsys):
-    other = tmp_path / "authored.yaml"
-    other.write_text(yaml.safe_dump({"items": [{"id": "s3-01", "set": "S3", "split": "dev", "prompt": "x"}]}),
-                     encoding="utf-8")
+def test_scoring_refuses_a_file_of_no_eval_schema(cli, fake, tmp_path, capsys):
+    other = tmp_path / "other.yaml"
+    other.write_text(yaml.safe_dump({"items": [{"id": "x-01", "prompt": "x"}]}), encoding="utf-8")
     assert route.main(["--run-id", "x1", "--items", str(other)]) == 1
-    assert "not items of the general schema" in capsys.readouterr().err and not fake.requests
+    assert "item x-01: needs set S3|S4|S5|S6|U" in capsys.readouterr().err and not fake.requests
+
+
+def test_older_sets_are_scored_and_holdout_and_monitor_items_left_out(cli, fake, tmp_path, capsys):
+    runs, _, _ = cli
+    batch = write_items(tmp_path / "b01" / "s3.yaml", authored("b01-s3-01", set="S3", format="audit"),
+                        authored("b01-s3-02", set="S3", format="audit", split="holdout"),
+                        authored("b01-u-01", set="U", format="audit", split="monitor"))
+    problems = tmp_path / "reasoning.yaml"
+    problems.write_text(yaml.safe_dump({"problems": [problem("r-1"), problem("r-2", holdout=True)]}), encoding="utf-8")
+    fake.chunks = [content(FACTUAL)]
+    assert route.main(["--run-id", "o1", "--items", str(batch.parent), "--items", str(problems)]) == 0
+    out = capsys.readouterr().out
+    assert "3 held-out or monitor items left out (never router tuning material)" in out
+    assert sorted(p.stem for p in (runs / "o1" / "items").glob("*.json")) == ["b01-s3-01", "r-1"]
+    assert len(fake.requests) == 2  # no call for an item left out
+    assert fake.bodies[1]["messages"][1]["content"].endswith(f"Last message:\n{problem('r-1')['question']}\n")
+    assert "science items routed to sources: false (S2): 1/1 (100.0 %)" in out  # the store holds chemistry
+    assert "science items routed to sources: false (S3): 1/1 (100.0 %)" in out  # and physics
+    assert route.main(["--run-id", "o2", "--items", str(batch.parent), "--items", str(problems),
+                       "--category", "chemistry"]) == 0  # an older item's category is its domain
+    assert [p.stem for p in (runs / "o2" / "items").glob("*.json")] == ["r-1"]
