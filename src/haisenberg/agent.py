@@ -9,7 +9,8 @@ configured patterns (`reasoning_policy.tool_call_markup`), and an empty or tool-
 With `evidence.enabled`, a message that lists items to judge then goes through the evidence ledger (evidence.py).
 With `routing.enabled`, the router call (router.py) comes first, and its route follows the tool rounds as a
 `{"route": ...}` item for in-process callers and a line of the reasoning. With `routing.apply` too, the route decides
-the reasoner's prompt (the parts it meets), its tools and, for chat, its request; the checks do not follow it yet.
+the reasoner's prompt (the parts it meets), its tools and, for chat, its request, and the checks: a chat route gets
+none, the claim checks need `sources`, the evidence ledger an audit.
 Every part the loop adds to a plain model call has a config switch (the system prompt, the tool prompt, each tool,
 the thinking budget, the checks, the removal of [S#] markers): with all of them off, the request is the
 conversation with the model's sampling, and the answer is the reply.
@@ -352,8 +353,8 @@ class Agent:
         report: dict[str, Any] = {}
         question = _question(history)
         trail = ask if ask_again else messages  # the retry's copy holds its own tool results too
-        if self.verifier and draft:
-            check = self.verifier.verify(question, draft, sources, _calculated(trail))
+        if self.verifier and draft and not chat:  # a chat route is not checked: the draft is the answer
+            check = self.verifier.verify(question, draft, sources, _calculated(trail), routed)
             try:
                 async for item in check:
                     if isinstance(item, Verification):
@@ -362,7 +363,7 @@ class Agent:
                         yield item
             finally:
                 await check.aclose()
-        if self.evidence and draft and (items := self.evidence.triggered(question)):
+        if self.evidence and draft and not chat and (items := self.evidence.triggered(question, routed)):
             run = self.evidence.run(turns, items, answer, _tool_results(trail))
             try:
                 async for item in run:
