@@ -261,8 +261,10 @@ verifier:                                  # claim checks on the draft; on/off: 
                                            # are not part of it, a unit in \text{…} (\mathrm, \mathbf) is a unit, \Omega and
                                            # \mu are Ω and µ (\(70 \times 0{,}80 = 56\), 72 \text{ км/ч} \times 0{,}5 \text{ ч}
                                            # = 36 are read and fixed when wrong); false: as before (\frac, \times, \cdot and
-                                           # \left( are read either way, inside $…$ too). Not yet replayed on recorded drafts:
-                                           # off until that replay
+                                           # \left( are read either way, inside $…$ too). Replayed on every recorded draft
+                                           # (2026-12-03, 4,893 item logs): 4,170 expressions checked against 3,855 with it
+                                           # off, 2 more fixes, both true slips (a resistance off by ten written in \( \)),
+                                           # no misreading. Off until the user's word
   arithmetic_max_change: 100               # a fix that changes c by this factor or more, flips its sign or goes to or from 0
                                            # (at c's precision), and a division whose c is the reciprocal of its value, is not
                                            # applied, only listed in the reasoning; 0 = no limit (every fix applied)
