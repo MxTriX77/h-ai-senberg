@@ -8,7 +8,8 @@ configured patterns (`reasoning_policy.tool_call_markup`), and an empty or tool-
 (written calculations are run first); an answer cut off where a call was removed gives way to the most complete one.
 With `evidence.enabled`, a message that lists items to judge then goes through the evidence ledger (evidence.py).
 With `routing.enabled`, the router call (router.py) comes first, and its route follows the tool rounds as a
-`{"route": ...}` item for in-process callers and a line of the reasoning; nothing acts on it yet.
+`{"route": ...}` item for in-process callers and a line of the reasoning. With `routing.apply` too, the route decides
+the reasoner's prompt (the parts it meets), its tools and, for chat, its request; the checks do not follow it yet.
 Every part the loop adds to a plain model call has a config switch (the system prompt, the tool prompt, each tool,
 the thinking budget, the checks, the removal of [S#] markers): with all of them off, the request is the
 conversation with the model's sampling, and the answer is the reply.
@@ -17,17 +18,20 @@ conversation with the model's sampling, and the answer is the reply.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import Config, ThinkingBudgetConfig, ToolCallMarkup
+from .config import Config, PromptPart, ThinkingBudgetConfig, ToolCallMarkup
 from .evidence import _LOOKALIKE, Evidence, Settled, listed_items
 from .llm import LLMClient, estimate_tokens
-from .router import Router
-from .tools import CALC_TOOLS, CALCULATE, Knowledge, Sources
+from .router import Route, Router
+from .tools import CALC_TOOLS, CALCULATE, COMPUTE, Knowledge, Sources
 from .verifier import Verification, Verifier, calculator_results, read_numbers, strip_cites
+
+log = logging.getLogger(__name__)
 
 DRAFT_MARK = "\n\nDraft answer:\n"
 CUT_NOTE = "\n[... shortened: context budget]"
@@ -63,6 +67,11 @@ def unscaled_room(tb: ThinkingBudgetConfig, max_tokens: int) -> int:
 def _joined(base: str, separator: str, more: str) -> str:
     """`more` after `base`; an empty base leaves no separator behind."""
     return f"{base.rstrip()}{separator}{more}" if base.strip() else more
+
+
+def _cut_of(prompt: str, parts: list[PromptPart]) -> bool:
+    """The parts, joined as they are sent, say the prompt's words in its order (white space apart)."""
+    return "".join(p.text for p in parts).split() == prompt.split()
 
 
 @dataclass
@@ -139,7 +148,36 @@ class Agent:
         self.markup = _Markup(self.policy.tool_call_markup) if self.policy.text_tool_calls else None
         self.evidence = Evidence(cfg, llm, checks=self.verifier is not None) if cfg.evidence.enabled else None
         self.min_items = cfg.evidence.min_items  # named items that make the whole list (listed_items)
-        self.router = Router(cfg, llm, knowledge) if cfg.routing.enabled else None  # recorded, not applied
+        self.router = Router(cfg, llm, knowledge) if cfg.routing.enabled else None
+        r = cfg.routing
+        self.routing = r if r.enabled and r.apply else None  # a route applies: it decides the prompt and the tools
+        self.own: set[str] = set()  # prompts of one's own (not cut into their parts): a routed call carries them whole
+        for key, parts in (("system_prompt", "system_parts"), ("tool_prompt", "tool_parts")):
+            if self.routing and not _cut_of(getattr(self.policy, key), getattr(r, parts)):
+                self.own.add(key)
+                log.warning("reasoning_policy.%s does not say what routing.%s says: routed calls carry it whole, so"
+                            " its text is not sent by need", key, parts)
+
+    def _system(self, route: Route | None, tools: list[dict[str, Any]]) -> str:
+        """The system message: the system prompt, after a blank line the tool prompt when tools are offered, on the
+        next line the compute prompt when the compute tool is. With a route, the parts it meets stand in place of a
+        prompt that is not one's own (a tool part only with a tool it instructs); a part not sent leaves no
+        separator behind."""
+        p = self.policy
+        names = {t["function"]["name"] for t in tools}
+        system = p.system_prompt if p.use_system_prompt else p.bare_system_prompt
+        tool_text = p.tool_prompt if tools and p.use_tool_prompt else ""
+        if route is not None and p.use_system_prompt and "system_prompt" not in self.own:
+            system = "".join(part.text for part in self.routing.system_parts if route.meets(part.when))
+        if route is not None and tool_text and "tool_prompt" not in self.own:
+            has = {"sources": bool(names - set(CALC_TOOLS)), "calculation": CALCULATE in names}  # what a part instructs
+            tool_text = "".join(part.text for part in self.routing.tool_parts
+                                if route.meets(part.when) and has.get(part.when, True))
+        if tool_text:
+            system = _joined(system, "\n\n", tool_text)
+        if COMPUTE in names:
+            system = _joined(system, "\n", p.compute_prompt)
+        return system
 
     def _calculations(self, written: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The calculate calls among calls written as text that cannot run as a round: run anyway (plain code)."""
@@ -147,14 +185,14 @@ class Agent:
         return [c for c in written if c["function"]["name"] == CALCULATE] if run else []
 
     def _run_tool(self, messages: list[dict[str, Any]], call: dict[str, Any], sources: Sources,
-                  budget: int) -> tuple[str, bool]:
+                  budget: int, tools: list[dict[str, Any]]) -> tuple[str, bool]:
         """Run one tool call and append its result, shortened to fit the prompt budget of the call that reads it:
         (the result lines for the reasoning, whether the result fitted)."""
         fn = call["function"]
         result, lines, _ = self.knowledge.run(fn["name"], fn["arguments"], sources)
         shown = "".join(f"- {line}\n" for line in lines) + "\n"
         message = {"role": "tool", "tool_call_id": call["id"], "content": ""}
-        room = int((budget - self._estimate([*messages, message])) * self.chars_per_token)
+        room = int((budget - self._estimate([*messages, message], tools)) * self.chars_per_token)
         fits = len(result) <= room
         if not fits:
             result = result[: max(0, room - len(CUT_NOTE))] + CUT_NOTE
@@ -162,16 +200,17 @@ class Agent:
         messages.append({**message, "content": result})
         return shown, fits
 
-    def _estimate(self, messages: list[dict[str, Any]]) -> int:
-        return estimate_tokens(messages, self.chars_per_token, self.knowledge.tools)
+    def _estimate(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+        """Prompt tokens of a call with these messages, counting the tools offered in the answer."""
+        return estimate_tokens(messages, self.chars_per_token, tools)
 
     def _fit_history(self, head: list[dict[str, Any]], history: list[dict[str, Any]],
-                     budget: int) -> list[dict[str, Any]]:
+                     budget: int, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Drop the oldest turns until the system message (`head`, empty without one) + history use at most half
         of the prompt budget (the rest is for tool results); what remains starts with a user message, and the last
         message is always kept."""
         history = list(history)
-        while len(history) > 1 and self._estimate([*head, *history]) > budget // 2:
+        while len(history) > 1 and self._estimate([*head, *history], tools) > budget // 2:
             history.pop(0)
             while len(history) > 1 and history[0]["role"] != "user":
                 history.pop(0)
@@ -179,26 +218,26 @@ class Agent:
 
     async def run(self, history: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
         route = await self.router.route(history) if self.router else None  # never fails: a failed call falls back
-        tools = self.knowledge.tools
-        system = self.policy.system_prompt if self.policy.use_system_prompt else self.policy.bare_system_prompt
-        if tools and self.policy.use_tool_prompt:
-            system = _joined(system, "\n\n", self.policy.tool_prompt)
-        if self.knowledge.computer:
-            system = _joined(system, "\n", self.policy.compute_prompt)
+        routed = route if self.routing else None  # the route applies (routing.apply)
+        tools = routed.keeps(self.knowledge.tools) if routed else self.knowledge.tools  # the tools of this answer
+        system = self._system(routed, tools)
         tb = self.policy.thinking_budget  # one budget for every reasoner round; the retry and the checks get none
         thinking: dict[str, Any] = {}
         shrunk = ""
-        scaled = bool(tb.field) and tb.enabled
-        if scaled:  # this answer's reasoner calls may write the budget plus the answer room
+        chat = routed is not None and routed.request_type == "chat"
+        scaled = bool(tb.field) and tb.enabled and not chat
+        if chat:  # no thinking budget: the answer's room alone, then the chat request (e.g. thinking off)
+            thinking = {**({"max_tokens": tb.answer_tokens} if tb.field else {}), **self.routing.chat_request}
+        elif scaled:  # this answer's reasoner calls may write the budget plus the answer room
             think = thinking_budget(_question(history), tb)
             thinking = {tb.field: think, "max_tokens": think + tb.answer_tokens}
         elif tb.field:  # no budget sent: the backend's own cap, and the room a full budget gets
             thinking = {"max_tokens": unscaled_room(tb, self.max_tokens)}
         budget = self.context - thinking.get("max_tokens", self.max_tokens)  # prompt tokens a reasoner call may use
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}] if system.strip() else []
-        turns = self._fit_history(list(messages), history, budget)
+        turns = self._fit_history(list(messages), history, budget, tools)
         messages += turns
-        need = self._estimate(messages)
+        need = self._estimate(messages, tools)
         if scaled and need > budget:  # a long question: think less, down to min_tokens, rather than refuse it
             fit = max(tb.min_tokens, self.context - need - tb.answer_tokens)
             if fit < thinking[tb.field]:
@@ -222,7 +261,7 @@ class Agent:
             fields: dict[str, Any] = {"tools": offered} if tools else {}
             if tools and not may_call:
                 fields["tool_choice"] = "none"
-            if (prompt := self._estimate(messages)) > budget:  # only by the few chars of a cut note
+            if (prompt := self._estimate(messages, tools)) > budget:  # only by the few chars of a cut note
                 fields["max_tokens"] = self.context - prompt
             reply = _Reply()
             call = self._call(messages, {**thinking, **fields}, reply, "reasoner")  # a lowered max_tokens wins
@@ -253,7 +292,7 @@ class Agent:
             for c in calls:
                 fn = c["function"]
                 yield {"reasoning_content": f"\n\n> {fn['name']}({_show_args(fn['arguments'])})\n"}
-                shown, fits = self._run_tool(messages, c, sources, budget)
+                shown, fits = self._run_tool(messages, c, sources, budget, tools)
                 room_left = room_left and fits  # a shortened result: no further tool rounds after this one
                 yield {"reasoning_content": shown}
             if final:
@@ -273,7 +312,7 @@ class Agent:
             tried = [("the draft", text, cut, reply)]
             for name in ("the retry", "the answer after its calculation"):
                 ask.append({"role": "user", "content": self.policy.answer_retry_prompt})
-                room = self.context - self._estimate(ask)  # the retry has no budget: max_tokens as configured, if it fits
+                room = self.context - self._estimate(ask, tools)  # the retry has no budget: max_tokens as configured, if it fits
                 if fields.get("max_tokens", self.max_tokens) > room:
                     fields["max_tokens"] = room
                 retry = _Reply()
@@ -295,7 +334,7 @@ class Agent:
                 for c in calc:
                     fn = c["function"]
                     yield {"reasoning_content": f"\n\n> {fn['name']}({_show_args(fn['arguments'])})\n"}
-                    yield {"reasoning_content": self._run_tool(ask, c, sources, self.context - self.max_tokens)[0]}
+                    yield {"reasoning_content": self._run_tool(ask, c, sources, self.context - self.max_tokens, tools)[0]}
             name, text, cut, reply = tried[-1]
             if not text:
                 yield {"reasoning_content": "\n\n> no answer on the retry\n"}

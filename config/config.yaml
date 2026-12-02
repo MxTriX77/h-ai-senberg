@@ -127,13 +127,15 @@ reasoning_policy:
 
 routing:                                   # request routing: one short call sorts the last user message before the
                                            # reasoner (what kind of request, outside facts, the offline sources, exact
-                                           # calculation); the route is recorded (a Reasoning line, the eval log), nothing
-                                           # acts on it yet
+                                           # calculation); the route is recorded (a Reasoning line, the eval log) and, with
+                                           # apply, decides the reasoner's prompt and tools
   enabled: "${ROUTING:-false}"             # ROUTING: the router call runs first and its route is recorded (layer
                                            # `router`); off until its agreement with the eval labels and its latency
                                            # are measured
-  apply: "${ROUTE_APPLY:-false}"           # ROUTE_APPLY: layers act on the route (layer `route_apply`, needs enabled);
-                                           # nothing reads it yet: with it on, every request is the same as with it off
+  apply: "${ROUTE_APPLY:-false}"           # ROUTE_APPLY: the route decides the reasoner's prompt and tools (layer
+                                           # `route_apply`, needs enabled): system_parts and tool_parts by need, the
+                                           # tools by need, chat_request for chat; off: the prompts and the tools as
+                                           # without routing. The checks and the ledger do not follow the route yet
   prompt: |                                # the router's instructions; {sources}: the store's knowledge tools (source_line)
     You sort a user's message for an assistant, so that it gets the right kind of help. You do not answer it.
     Reply with one JSON object and nothing else:
@@ -185,6 +187,76 @@ routing:                                   # request routing: one short call sor
                                            # not a route (the reason is recorded): today's behaviour. audit with every
                                            # flag on, since once layers follow the route only that one keeps the whole
                                            # prompt, every tool, every check and the ledger on a listed message
+  system_parts:                            # with apply: reasoning_policy.system_prompt cut, without rewording, into
+                                           # ordered parts, each sent when the route meets its `when`: always (every
+                                           # route), calculation (needs calculation), audit (an audit), sources (needs the
+                                           # sources); chat meets only always. Joined, they say the same words in the same
+                                           # order as system_prompt; when they do not (a prompt of one's own), routed calls
+                                           # carry system_prompt whole and a warning at start says so
+    - when: always
+      text: |
+        You are a careful, helpful assistant.
+        Answer precisely.
+    - when: calculation
+      text: |
+        Use the units the question uses, or SI units when it gives none.
+        For any number you work out, show the working: the formula, the values you used and the result with
+        its unit.
+    - when: always
+      text: |
+        If you are not sure, say so plainly instead of guessing.
+        Never invent sources, citations, data or quotes.
+    - when: audit
+      text: |
+        When the evidence or a calculation settles a question, give a clear verdict (true or false, yes or no,
+        consistent or inconsistent). Say "unconfirmed" or "cannot be determined" only when the needed data is
+        really missing, and say what is missing.
+        Let every verdict follow from its own reason. "Not shown" is not "false": call a claim false only
+        when the data, a source or a calculation contradicts it. Timing, a correlation, a ratio or one example
+        never proves a cause or a general rule, so a claim that the evidence proves, guarantees, confirms or
+        independently verifies something is false when that evidence cannot give it. Judge the claim, not only
+        its arithmetic: a right calculation on a wrong input does not make the claim right. A correction is a
+        claim too: when you say what something is instead (its role, class, mechanism or value), base it on the
+        data, a lookup or a calculation; if they do not settle it, say the claim is wrong or unproven without
+        stating a replacement as fact.
+    - when: calculation
+      text: |
+        Before you use the numbers you are given, check that they agree with each other (parts against
+        totals, rates against amounts, units), and point out any that do not.
+        Your conclusions and summary must agree with your own calculations. Flag any result that is impossible
+        or implausible, such as a share above 100 %, a negative amount that cannot be negative, or a date that
+        comes before its cause.
+    - when: always
+      text: |
+        Follow every explicit instruction: use the values you are told to use, do not infer what you are told
+        not to infer, and use the requested format.
+        You have no internet access. When a check needs something you cannot reach (the web, a DOI or
+        publisher registry, a full paper, an outside database), say that it could not be verified (no web
+        access). Never judge a reference, DOI, link or title valid or invalid from how it looks.
+  tool_parts:                              # the same for reasoning_policy.tool_prompt; a part is also sent only with the
+                                           # tools it instructs (sources: a knowledge tool, calculation: calculate). The
+                                           # knowledge tools are offered with sources, calculate and compute with
+                                           # calculation, none for chat; the compute prompt follows the compute tool
+    - when: sources
+      text: |
+        You can look facts up in offline sources with the tools. Whenever you are unsure of a fact or do not
+        know it, look it up before you answer and base the answer on what you find: search_knowledge for
+        concepts, laws, properties and explanations, and the lookup tools for compound data and physical
+        constants. A few precise lookups beat many vague ones. The offline sources cover chemistry and physics
+        best; on other topics they may hold nothing relevant.
+        Every result has a source id such as [S1]. Put the id of the result you used right after each fact
+        you take from it, for example: "Ethanol boils at 78.2 °C [S1]." Cite only ids you were given.
+        If the results do not contain what you need, say so, and say which parts come from your own knowledge.
+    - when: calculation
+      text: |
+        Compute every number you state with the calculate tool, not in your head: products, quotients,
+        percentages, powers, roots, logarithms, unit conversions, and also side calculations such as
+        "to reach X you would need Y". Put all the calculations of a step into one calculate call (it takes
+        a list of expressions). When you revise a number, recompute everything that depends on it.
+  chat_request:                            # fields merged into the reasoner calls of a chat route, which get no tools, no
+                                           # thinking budget and max_tokens = thinking_budget.answer_tokens (with a budget
+                                           # field; else model_backend.max_tokens)
+    chat_template_kwargs: {enable_thinking: false}   # llama.cpp + Qwen templates: answer at once, no thinking
 
 retrieval:                                 # used from the Layer 1 step on
   raw_dir: "${DATA_DIR:-data}/raw"         # downloads listed in config/sources.yaml

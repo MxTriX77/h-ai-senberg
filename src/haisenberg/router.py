@@ -5,8 +5,9 @@ labelled with), whether a correct answer depends on facts from outside the conve
 offline sources are likely to hold them (`sources`) and whether it needs exact calculation (`calculation`). The
 classification is the model's: the prompt and every text around it live in the config (`routing`), and what the
 sources cover is read from the store and the tool texts. A failed call, one that does not fit the context or a reply
-that is not a route gives `routing.fallback` as a whole, with the reason. Nothing acts on the route yet: the loop
-records it (agent.py).
+that is not a route gives `routing.fallback` as a whole, with the reason. The loop records the route (agent.py) and,
+with `routing.apply`, gives the reasoner the prompt parts the route meets (`Route.meets`) and the tools it keeps
+(`Route.keeps`).
 """
 
 from __future__ import annotations
@@ -22,13 +23,14 @@ import httpx
 from .config import Config
 from .evidence import text_of
 from .llm import LLMClient, UpstreamError, estimate_tokens
-from .tools import SEARCH, Knowledge
+from .tools import CALC_TOOLS, SEARCH, Knowledge
 from .verifier import complete
 
 log = logging.getLogger(__name__)
 
 REQUEST_TYPES = ("chat", "factual", "analytic", "audit")
 FLAGS = ("facts", "sources", "calculation")
+NEEDS = ("always", "calculation", "audit", "sources")  # the `when` of a part of a routed prompt
 STAGE = "router"  # the call's name in a stage log
 TOO_LONG = "too long for the context"
 FAILED = "failed:"  # starts the reason of a call that failed upstream
@@ -54,6 +56,20 @@ class Route:
         flags = "; ".join(f"{f}: {'yes' if getattr(self, f) else 'no'}" for f in FLAGS)
         why = f" (fallback: {self.fallback})" if self.fallback is not None else ""
         return f"\n\n> route: {self.request_type}; {flags}{why}\n"
+
+    def meets(self, when: str) -> bool:
+        """Whether a prompt part tagged `when` (NEEDS) is for this route: `always` for every route, `calculation`
+        when it needs calculation, `audit` for an audit, `sources` when it needs the sources; a chat route meets
+        only `always`."""
+        if self.request_type == "chat":
+            return when == "always"
+        return {"always": True, "calculation": self.calculation, "audit": self.request_type == "audit",
+                "sources": self.sources}[when]
+
+    def keeps(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The tools of `tools` (the ones the configuration offers) this route is offered: the knowledge tools when
+        it needs the sources, calculate and compute when it needs calculation; none for chat."""
+        return [t for t in tools if self.meets("calculation" if t["function"]["name"] in CALC_TOOLS else "sources")]
 
 
 def read_route(reply: str) -> tuple[Route | None, str]:

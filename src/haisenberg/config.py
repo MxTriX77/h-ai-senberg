@@ -175,11 +175,34 @@ class RouteConfig(_Section):
         return v
 
 
+class PromptPart(_Section):
+    """A part of a routed prompt (haisenberg.router): its text is sent when the route meets its `when`."""
+
+    when: str  # one of haisenberg.router.NEEDS
+    text: str
+
+    @field_validator("when")
+    @classmethod
+    def _known_need(cls, v: str) -> str:
+        from .router import NEEDS
+
+        if v not in NEEDS:
+            raise ValueError(f"{v!r} is not one of {list(NEEDS)}")
+        return v
+
+    @field_validator("text")
+    @classmethod
+    def _not_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v
+
+
 class RoutingConfig(_Section):
     """Request routing (haisenberg.router): one model call sorts the last user message before the reasoner."""
 
     enabled: bool  # the router call runs and its route is recorded (layer switch)
-    apply: bool  # layers act on the route; nothing reads it yet (layer switch)
+    apply: bool  # the route decides the reasoner's prompt parts and tools (layer switch)
     prompt: str  # the router's instructions; {sources}: one line per knowledge tool the store has
     input: str  # the router's user message; {context}: the earlier turns, {message}: the last user message
     source_line: str  # one line of {sources}: {description}, {name}, {domains}
@@ -190,6 +213,9 @@ class RoutingConfig(_Section):
     context_chars: NonNegativeInt  # last characters of the earlier turns the router sees; 0 = none
     message_chars: PositiveInt  # a longer last message is shown as its first and last halves
     fallback: RouteConfig  # the route when the call fails or its reply is not a route
+    system_parts: Annotated[list[PromptPart], Field(min_length=1)]  # reasoning_policy.system_prompt cut by need
+    tool_parts: Annotated[list[PromptPart], Field(min_length=1)]  # reasoning_policy.tool_prompt cut by need
+    chat_request: dict[str, Any] = {}  # fields merged into the reasoner calls of a chat route
 
     @field_validator("prompt", "input", "source_line", "none")
     @classmethod
