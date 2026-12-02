@@ -114,32 +114,37 @@ def test_the_report_scores_against_the_labels():
     items = [ready(item("science-dev-001", request_type="factual", offline_base="yes",
                         prompt="What is the boiling point of ethanol at sea level?")),
              ready(item("conversation-dev-001", request_type="chat", offline_base="n/a", prompt="Hi there!")),
-             ready(item("reasoning-dev-001"))]  # analytic, offline_base n/a
+             ready(item("reasoning-dev-001")), ready(item("reasoning-dev-002"))]  # analytic, offline_base n/a
     records = [record("science-dev-001", "factual", True, False, False),
                record("conversation-dev-001", "chat", False, False, False, seconds=0.3),
-               record("reasoning-dev-001", "analytic", True, True, True, "no JSON object", seconds=1.0)]
+               record("reasoning-dev-001", "analytic", False, False, True, seconds=1.0),
+               record("reasoning-dev-002", "audit", True, True, True, "no JSON object", seconds=9.0)]  # a failure
     text = route.report(records, items, ["science", "procedure"])
     lines = text.splitlines()
-    assert lines[:6] == ["router: 3 items", "fallbacks: 1", "  no JSON object: 1",
+    assert lines[:6] == ["router: 4 items, 3 scored", "fallbacks: 1", "  no JSON object: 1",
                          "seconds per call: median 0.50, p90 1.00", "median prompt tokens: 600",
-                         "median completion tokens: 30"]
+                         "median completion tokens: 30"]  # the fallback's 9 s are not the router's seconds
     assert "request_type: 3/3 (100.0 %) agree" in lines
     table = lines[lines.index("request_type: 3/3 (100.0 %) agree") + 1:][:5]
     assert table[0].split() == ["label", "\\", "route", "chat", "factual", "analytic", "audit"]
     assert [row.split() for row in table[1:]] == [["chat", "1", "0", "0", "0"], ["factual", "0", "1", "0", "0"],
                                                   ["analytic", "0", "0", "1", "0"], ["audit", "0", "0", "0", "0"]]
-    assert "sources (category): 1/3 (33.3 %) agree" in lines and "sources (offline_base): 1/3 (33.3 %) agree" in lines
-    assert "facts (offline_base): 2/3 (66.7 %) agree" in lines
+    assert "sources (category): 2/3 (66.7 %) agree" in lines and "sources (offline_base): 2/3 (66.7 %) agree" in lines
+    assert "facts (offline_base): 3/3 (100.0 %) agree" in lines
     assert "science items routed to sources: false: 1/1 (100.0 %)" in lines
     assert "calculation: true, per category: conversation 0/1 (0.0 %), reasoning 1/1 (100.0 %), science 0/1 (0.0 %)" \
         in lines
-    assert "disagreements: 2 items" in lines
-    wrong = lines[lines.index("disagreements: 2 items") + 1:]
+    assert "disagreements: 1 items" in lines
+    wrong = lines[lines.index("disagreements: 1 items") + 1:]
     assert wrong[0].startswith("  science-dev-001  label: science, factual, offline_base yes  route: factual, facts yes,"
                                " sources no, calculation no  differs: sources (category); sources (offline_base)")
-    assert wrong[0].endswith('"What is the boiling point of ethanol at sea level?"')
-    assert "differs: sources (category); sources (offline_base); facts (offline_base)" in wrong[1]
-    assert "(fallback: no JSON object)" in wrong[1] and len(wrong) == 2  # the chat item agrees on every reading
+    assert wrong[0].endswith('"What is the boiling point of ethanol at sea level?"') and len(wrong) == 1
+
+
+def test_a_report_of_fallbacks_only():
+    records = [record("reasoning-dev-001", "audit", True, True, True, "failed: x")]
+    assert route.report(records, [ready(item("reasoning-dev-001"))], ["science"]).splitlines() == [
+        "router: 1 items, 0 scored", "fallbacks: 1", "  failed: x: 1"]
 
 
 def test_half_is_fixed_by_the_id():
@@ -196,7 +201,7 @@ def test_scoring_run_records_and_resumes(cli, fake, capsys):
     assert "Subject areas: chemistry, physics." in fake.bodies[0]["messages"][0]["content"]  # {sources} from the store
     assert fake.bodies[1]["messages"][1]["content"].startswith("Earlier turns:\nuser: Aconcagua?\n\nassistant: About")
     man = json.loads((runs / "r1" / "manifest.json").read_text(encoding="utf-8"))
-    assert man["mode"] == "route" and man["layers"]["router"] is False  # scored whatever routing.enabled says
+    assert man["mode"] == "route" and man["layers"]["router"] is True and man["layers"]["route_apply"] is False
     rec = json.loads((runs / "r1" / "items" / "science-dev-001.json").read_text(encoding="utf-8"))
     assert rec["id"] == "science-dev-001" and rec["route"] == ROUTE and rec["seconds"] >= 0
     assert (rec["prompt_tokens"], rec["completion_tokens"]) == (640, 28)
@@ -243,15 +248,32 @@ def test_a_failed_call_leaves_no_record_and_runs_again(cli, fake, capsys):
     assert route.main(two) == 1
     out = capsys.readouterr().out
     assert "conversation-dev-001     call failed: Loading model (no record)" in out
-    assert report_of(out).startswith("router: 1 items\n")  # the report of the items that have a record
+    assert report_of(out).startswith("router: 1 items, 1 scored\n")  # the report of the items that have a record
     assert out.rstrip().endswith("1 router calls failed upstream and have no record: run again with the same --run-id")
     assert sorted(p.stem for p in (runs / "f1" / "items").glob("*.json")) == ["science-dev-001"]
     fake.chunks = [content("Chat, I think.")]  # an unreadable reply is the router's result: a record
     assert route.main(two) == 0
     out = capsys.readouterr().out
-    assert "1 items already done" in out and len(fake.requests) == 3 and "router: 2 items" in out
+    assert "1 items already done" in out and len(fake.requests) == 3 and "router: 2 items, 1 scored" in out
     rec = json.loads((runs / "f1" / "items" / "conversation-dev-001.json").read_text(encoding="utf-8"))
     assert rec["route"]["fallback"] == "no JSON object" and rec["route"]["request_type"] == "audit"
+
+
+def test_the_routing_switches_are_not_the_runs_identity(cli, fake, monkeypatch):
+    runs, items, _ = cli
+    fake.chunks = [content(FACTUAL)]
+    one = ["--run-id", "s1", "--items", str(items), "--ids", "science-dev-001"]
+    assert route.main(one) == 0
+    monkeypatch.setenv("ROUTING", "true")
+    monkeypatch.setenv("ROUTE_APPLY", "true")
+    assert route.main(one) == 0 and len(fake.requests) == 1  # resumed: nothing to call again
+
+
+def test_ids_and_half_do_not_combine(cli, fake, capsys):
+    _, items, _ = cli
+    with pytest.raises(SystemExit):
+        route.main(["--run-id", "h1", "--items", str(items), "--ids", "science-dev-001", "--half", "a"])
+    assert "--ids and --half do not combine" in capsys.readouterr().err and not fake.requests
 
 
 def test_scoring_refuses_items_of_another_schema(cli, fake, tmp_path, capsys):

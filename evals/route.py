@@ -9,9 +9,11 @@ with the runner's manifest (evals.run) and one record per item in items/: the ro
 seconds of the call and its prompt and completion tokens. A call that failed upstream leaves no record: the command
 goes on, says how many failed and exits with status 1. It resumes item by item under the same run id (running the
 failed ones again) and is refused when the config changed (one run id per prompt version). `--half a|b` keeps one
-fixed half of the items, by a hash of the id alone, before `--limit`: tune the router prompt on one half, check it
-on the other. The report is printed from the records and the items' labels, without a model, so a finished run
-prints it again at once.
+fixed half of the items, by a hash of the id alone, before `--limit` (not with `--ids`): tune the router prompt on
+one half, check it on the other. `routing.enabled` and `routing.apply` are set to fixed values before the manifest
+is made, so a run resumes whatever ROUTING and ROUTE_APPLY say. The report is printed from the records and the
+items' labels, without a model, so a finished run prints it again at once; fallback records are counted with their
+reasons and left out of every other figure.
 """
 
 from __future__ import annotations
@@ -99,19 +101,24 @@ def _share(n: int, total: int) -> str:
 
 
 def report(records: list[dict[str, Any]], items: list[dict[str, Any]], science: list[str]) -> str:
-    """The router's agreement with the items' labels, from the records alone: counts, fallbacks, seconds and tokens;
-    `request_type` with its confusion table; `sources` against the category (`science`: the science categories)
-    and against `offline_base`, and the science items routed away from the sources; `facts` against
+    """The router's agreement with the items' labels, from the records alone: counts and the fallbacks with their
+    reasons; then, over the records that are not fallbacks (the router's failures are not its judgments), seconds and
+    tokens; `request_type` with its confusion table; `sources` against the category (`science`: the science
+    categories) and against `offline_base`, and the science items routed away from the sources; `facts` against
     `offline_base`; the share routed to `calculation` per category; every disagreement."""
     by_id = {q["id"]: q for q in items}
-    rows = [(by_id[r["id"]], r["route"]) for r in records]
+    falls = Counter(r["route"]["fallback"] for r in records if r["route"]["fallback"])
+    scored = [r for r in records if not r["route"]["fallback"]]
+    rows = [(by_id[r["id"]], r["route"]) for r in scored]
     n = len(rows)
-    falls = Counter(route["fallback"] for _, route in rows if route["fallback"])
-    out = [f"router: {n} items", f"fallbacks: {sum(falls.values())}", *(f"  {k}: {v}" for k, v in falls.most_common())]
-    seconds = [r["seconds"] for r in records]
+    out = [f"router: {len(records)} items, {n} scored", f"fallbacks: {sum(falls.values())}",
+           *(f"  {k}: {v}" for k, v in falls.most_common())]
+    if not n:
+        return "\n".join(out)
+    seconds = [r["seconds"] for r in scored]
     out.append(f"seconds per call: median {statistics.median(seconds):.2f}, p90 {_p90(seconds):.2f}")
     for field in ("prompt_tokens", "completion_tokens"):
-        values = [r[field] for r in records if r[field] is not None]
+        values = [r[field] for r in scored if r[field] is not None]
         out.append(f"median {field.replace('_', ' ')}: {statistics.median(values) if values else 'n/a'}")
     readings = [  # (name, the route's field, what the item's labels expect of it)
         ("request_type", "request_type", lambda q: q["request_type"]),
@@ -165,8 +172,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, help="N items, a share of each category in proportion to its size")
     parser.add_argument("--half", choices=("a", "b"), help="one fixed half of the items (by their ids), before --limit")
     args = parser.parse_args(argv)
+    if args.ids and args.half:  # an id of the other half would vanish silently
+        parser.error("--ids and --half do not combine: name the items, or take a half")
     try:
         cfg = load_config()
+        cfg.routing.enabled, cfg.routing.apply = True, False  # the call is made whatever they say: not the identity
         run.prepare(cfg, run.load_modes())  # evals.request (the token counts) as in every eval run
         items = keep(load(args.items), run._listed(args.category), run._listed(args.request_type),
                      run._listed(args.lang))

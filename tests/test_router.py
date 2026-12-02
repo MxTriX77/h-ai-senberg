@@ -2,6 +2,9 @@
 is shown, the call and its fallback; then the loop with the router on and off (agent-loop "Route for in-process
 callers") and the wire."""
 
+import copy
+import json
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -247,11 +250,42 @@ async def test_a_failed_call_gives_the_fallback(cfg, fake):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("reply, why", [("Chat.", "no JSON object"), ('{"request_type": "chat"}', "no facts")])
+@pytest.mark.parametrize("reply, why", [
+    ("Chat.", "no JSON object"), ('{"request_type": "chat"}', "no facts"),
+    ('{"request_type": "chat", "facts": ' + "1" * 5000 + "}", "not valid JSON"),  # the parser refuses the number
+])
 async def test_an_unreadable_reply_gives_the_fallback(cfg, fake, reply, why):
     fake.scripts = [[content(reply)]]
     route = await router(cfg, fake).route([{"role": "user", "content": "hi"}])
     assert route.item() == {**cfg.routing.fallback.model_dump(), "fallback": why}
+
+
+BROKEN = [{"role": "user", "content": [{"type": "text", "text": ["x"]}]}, {"role": "assistant", "content": "ok"},
+          {"role": "user", "content": "hi"}]  # an earlier turn whose text part is not text
+
+
+@pytest.mark.anyio
+async def test_an_unreadable_conversation_gives_the_fallback(cfg, fake):
+    route = await router(cfg, fake).route(BROKEN)
+    assert route.fallback.startswith("unreadable conversation: ") and route.request_type == "audit"
+    assert not fake.requests
+
+
+@pytest.mark.anyio
+async def test_an_unreadable_conversation_is_still_answered(cfg, fake):
+    cfg.routing.enabled = True
+    fake.chunks = [content("Fine.")]
+    items = [i async for i in Agent(cfg, fake.client(cfg.model_backend), Knowledge(None, cfg)).run(BROKEN)]
+    assert "".join(i.get("content", "") for i in items) == "Fine." and len(fake.requests) == 1  # the reasoner's
+    assert next(i["route"] for i in items if "route" in i)["fallback"].startswith("unreadable conversation: ")
+
+
+def test_a_stored_tool_without_a_text_is_named(cfg):
+    cfg.reasoning_policy.tools_off = ["lookup_compound"]
+    k = Knowledge(Kinds({"text": ["chemistry"], "compound": ["chemistry"]}), cfg)
+    del cfg.tools["lookup_compound"]  # not offered, so the tools did not need it
+    with pytest.raises(ConfigError, match=r"tools\.lookup_compound: the store offers this tool but the config has no"):
+        sources(cfg, k)
 
 
 @pytest.mark.anyio
@@ -300,10 +334,19 @@ async def test_router_off_adds_nothing(cfg, fake, full):
     assert not any("route" in i for i in items) and "> route:" not in trace(items)
 
 
+EARLIER = [{"role": "user", "content": "What is ethanol?"}, {"role": "assistant", "content": "A liquid alcohol."},
+           {"role": "user", "content": "And its boiling point?"}, {"role": "assistant", "content": "About 78 °C."}]
+LONG = TASK + "\n\nNotes: " + "the sample was stored in a sealed flask and checked daily. " * 80  # > message_chars
+
+
 @pytest.mark.anyio
-async def test_nothing_acts_on_the_route(cfg, fake, full):
-    history = [{"role": "user", "content": TASK}]
+@pytest.mark.parametrize("history", [[{"role": "user", "content": TASK}], [*EARLIER, {"role": "user", "content": LONG}]],
+                         ids=["one-turn", "turns-and-a-long-message"])
+async def test_nothing_acts_on_the_route(cfg, fake, full, history):
+    cfg.llama_server.ctx_size = 65536  # room for the whole conversation: no turn is dropped to fit
+    sent = copy.deepcopy(history)
     off_items, off_bodies, off_stages = await answer(cfg, fake, full, history)
+    assert json.loads(off_bodies[0])["messages"][1:] == sent
     cfg.routing.enabled = True
     on = await answer(cfg, fake, full, history, [[content(FACTUAL)]])
     cfg.routing.apply = True
@@ -311,7 +354,11 @@ async def test_nothing_acts_on_the_route(cfg, fake, full):
     route = {"route": {"request_type": "factual", "facts": True, "sources": False, "calculation": False,
                        "fallback": None}}
     line = {"reasoning_content": LINE}
+    assert history == sent  # the router read the conversation and left it as it was
     for items, bodies, stages in (on, applied):
+        assert json.loads(bodies[1])["messages"][1:] == sent  # the reasoner gets the whole conversation, unchanged
+        cut = cfg.routing.cut_mark in json.loads(bodies[0])["messages"][1]["content"]
+        assert cut == (len(history[-1]["content"]) > cfg.routing.message_chars)  # the router alone saw it cut
         assert bodies[1:] == off_bodies  # the reasoner's, the retry's, the checks' and the ledger's, byte for byte
         assert stages == ["router", *off_stages]
         assert [i for i in items if i not in (route, line)] == off_items  # and nothing else in the answer moved
@@ -353,7 +400,7 @@ async def test_no_route_for_a_question_too_long(cfg, fake, built_store):
     assert "too long for the model's context" in "".join(i.get("content", "") for i in items)
     assert not any("route" in i for i in items) and "> route:" not in trace(items)
     head = cfg.routing.prompt.split("{sources}")[0]
-    assert all(b["messages"][0]["content"].startswith(head) for b in fake.bodies)  # the router's only: no reasoner
+    assert len(fake.bodies) == 1 and fake.bodies[0]["messages"][0]["content"].startswith(head)  # the router's alone
 
 
 # --- the wire ----------------------------------------------------------------------------------------
