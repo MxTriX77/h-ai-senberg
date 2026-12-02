@@ -45,28 +45,32 @@ def test_missed_needless_and_empty_lookups(tmp_path):
         log("science-dev-001", offline_base="yes"),  # the store holds the facts and nothing was looked up
         log("science-dev-002", call("search_knowledge", "boiling point of ethanol", 2), offline_base="partial"),
         log("science-dev-003", call("lookup_constant", "tea brewing time", 0), offline_base="no"),  # not in the store
+        log("science-dev-004", offline_base="n/a"),  # needs no outside facts: nothing expected, nothing looked up
         log("coding-dev-001", call("search_knowledge", "python sort", 0), call("search_knowledge", "Python  SORT", 0),
             drift_auto=True),
         log("math-dev-001", call("calculate", "2 * 3", 0)),  # the calculator is no lookup
         log("chat-dev-001", call("search_knowledge", "hello", 1), error="upstream down"),  # failed: left out
     ]
-    rows = {r["id"]: audit(r, SCIENCE, False) for r in logs[:5]}
+    rows = {r["id"]: audit(r, SCIENCE, False) for r in logs[:6]}
     assert rows["science-dev-001"]["missed"] and not rows["science-dev-001"]["needless"]
     assert rows["science-dev-002"]["expected"] == {"store"} and not rows["science-dev-002"]["missed"]
-    assert rows["science-dev-003"]["expected"] == set() and rows["science-dev-003"]["needless"]
+    lacking = rows["science-dev-003"]  # a science item: trying the store is allowed, never needless
+    assert lacking["expected"] == set() and not (lacking["missed"] or lacking["needless"])
+    assert lacking["lacks"] and lacking["lacks_looked"]
+    assert rows["science-dev-004"]["lacks"] and not rows["science-dev-004"]["lacks_looked"]
     coding, math = rows["coding-dev-001"], rows["math-dev-001"]
-    assert coding["needless"] and coding["drift"] and coding["repeats"] == 1  # the drift is needless too
-    assert math["own"] == [] and not (math["missed"] or math["needless"])
+    assert coding["needless"] and coding["drift"] and coding["repeats"] == 1  # the drift is needless
+    assert not coding["lacks"] and math["own"] == [] and not (math["missed"] or math["needless"])
     f = figures(list(rows.values()))
-    assert {k: f[k] for k in ("items", "expected", "not_expected", "with_lookup", "missed", "needless", "drift",
-                              "lookups", "empty", "repeats")} == {
-        "items": 5, "expected": 2, "not_expected": 3, "with_lookup": 3, "missed": 1, "needless": 2, "drift": 1,
-        "lookups": 4, "empty": 3, "repeats": 1}
+    assert {k: f[k] for k in ("items", "expected", "not_expected", "lacks", "lacks_looked", "with_lookup", "missed",
+                              "needless", "drift", "lookups", "empty", "repeats")} == {
+        "items": 6, "expected": 2, "not_expected": 4, "lacks": 2, "lacks_looked": 1, "with_lookup": 3, "missed": 1,
+        "needless": 1, "drift": 1, "lookups": 4, "empty": 3, "repeats": 1}
     text = report([write(tmp_path / "run-s", logs)])
-    assert "- run-s: 5 answers (1 failed upstream, left out); tools offered: search_knowledge," in text
-    assert "| run-s | all | 5 | 2 | 3 | 3 of 5 | 1 | 2 | 1 | 0.8 |" in text
-    assert "| run-s | science | 3 | 2 | 1 | 2 of 3 | 1 | 1 | 0 | 0.67 |" in text
-    assert "| run-s | coding | 1 | 0 | 1 | 1 of 1 | 0 | 1 | 1 | 2 |" in text
+    assert "- run-s: 6 answers (1 failed upstream, left out); tools offered: search_knowledge," in text
+    assert "| run-s | all | 6 | 2 | 4 | 1 of 2 | 3 of 6 | 1 | 1 | 1 | 0.67 |" in text
+    assert "| run-s | science | 4 | 2 | 2 | 1 of 2 | 2 of 4 | 1 | 0 | 0 | 0.5 |" in text
+    assert "| run-s | coding | 1 | 0 | 1 | – | 1 of 1 | 0 | 1 | 1 | 2 |" in text
     assert "| run-s | all | 4 | 4 | 0 | search_knowledge 3, lookup_constant 1 |" in text  # where
     assert "| run-s | all | 4 | 3 of 4 | 1 | – | 0 | 0 | – |" in text  # how: no claim stage, no re-search
     assert "| run-s | chat |" not in text
@@ -75,16 +79,18 @@ def test_missed_needless_and_empty_lookups(tmp_path):
 def test_the_web_is_expected_where_the_store_lacks_the_facts(tmp_path):
     logs = [log("facts-dev-001", call("search_web", "longest river in Europe", 3), offline_base="no"),
             log("facts-dev-002", call("search_knowledge", "longest river", 0), offline_base="no", drift_auto=True),
-            log("science-dev-001", call("search_web", "ethanol", 2), offline_base="yes")]
+            log("science-dev-001", call("search_web", "ethanol", 2), offline_base="yes"),
+            log("science-dev-002", call("search_knowledge", "tea brewing time", 0), offline_base="no")]
     rows = {r["id"]: audit(r, SCIENCE, True) for r in logs}
     assert rows["facts-dev-001"]["expected"] == {"web"}
     assert not (rows["facts-dev-001"]["missed"] or rows["facts-dev-001"]["needless"])
     assert rows["facts-dev-002"]["missed"] and rows["facts-dev-002"]["needless"]  # the store instead of the web
     assert rows["science-dev-001"]["missed"] and rows["science-dev-001"]["needless"]  # the web instead of the store
+    assert rows["science-dev-002"]["missed"] and not rows["science-dev-002"]["needless"]  # trying the store is allowed
     assert audit(logs[0], SCIENCE, False)["expected"] == set()  # a run that does not offer the web expects none
     text = report([write(tmp_path / "run-w", logs, [*TOOLS[:3], "search_web", *TOOLS[3:]])])
-    assert "| run-w | all | 3 | 3 | 0 | 3 of 3 | 2 | 2 | 1 | 1 |" in text
-    assert "| run-w | all | 3 | 1 | 2 | search_web 2, search_knowledge 1 |" in text
+    assert "| run-w | all | 4 | 4 | 0 | 1 of 1 | 4 of 4 | 3 | 2 | 1 | 1 |" in text
+    assert "| run-w | all | 4 | 2 | 2 | search_web 2, search_knowledge 2 |" in text
 
 
 def test_a_run_without_an_answer_in_its_stage_log_is_skipped(tmp_path, capsys):
@@ -96,7 +102,7 @@ def test_a_run_without_an_answer_in_its_stage_log_is_skipped(tmp_path, capsys):
     assert "- run-old: no stage log, skipped" in text and "| run-old |" not in text
     assert "- run-replay: its stage log holds no answer of the model (the checks replayed), skipped" in text
     assert "| run-replay |" not in text
-    assert "| run-new | all | 1 | 1 | 0 | 0 of 1 | 1 | 0 | 0 | 0 |" in text
+    assert "| run-new | all | 1 | 1 | 0 | – | 0 of 1 | 1 | 0 | 0 | 0 |" in text
     assert main([str(old)]) == 0
     out = capsys.readouterr().out
     assert "no stage log, skipped" in out and "| run |" not in out  # nothing to tabulate
@@ -110,11 +116,11 @@ def test_a_routed_run_is_split_by_route(tmp_path):
             log("chat-dev-001", route=ROUTE | {"request_type": "chat", "sources": False, "facts": False}),
             log("math-dev-001", route=ROUTE | {"fallback": "failed: 500"})]
     text = report([write(tmp_path / "run-r", logs)])
-    assert "| run-r | route: sources | 1 | 1 | 0 | 1 of 1 | 0 | 0 | 0 | 1 |" in text
-    assert "| run-r | route: no facts | 1 | 1 | 0 | 0 of 1 | 1 | 0 | 0 | 0 |" in text  # the router sent it away
-    assert "| run-r | route: facts, not sources | 1 | 0 | 1 | 0 of 1 | 0 | 0 | 0 | 0 |" in text
+    assert "| run-r | route: sources | 1 | 1 | 0 | – | 1 of 1 | 0 | 0 | 0 | 1 |" in text
+    assert "| run-r | route: no facts | 1 | 1 | 0 | – | 0 of 1 | 1 | 0 | 0 | 0 |" in text  # the router sent it away
+    assert "| run-r | route: facts, not sources | 1 | 0 | 1 | – | 0 of 1 | 0 | 0 | 0 | 0 |" in text
     assert "| run-r | route: chat | 1 |" in text and "| run-r | route: fallback | 1 |" in text
-    assert "| run-r | all | 5 | 2 | 3 | 1 of 5 | 1 | 0 | 0 | 0.2 |" in text
+    assert "| run-r | all | 5 | 2 | 3 | – | 1 of 5 | 1 | 0 | 0 | 0.2 |" in text
     unrouted = report([write(tmp_path / "run-u", [log("science-dev-001", offline_base="yes")])])
     assert "| run-u | all |" in unrouted and "route:" not in unrouted
 

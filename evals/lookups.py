@@ -9,10 +9,11 @@ the store. The verifier's re-searches (stage `research`) check claims; they are 
 tables, one row per run and set (an item's category, or the set of an older item), then one per route group when the
 logs carry the router's route:
 
-- when: the answers, those whose labels expect a lookup and those they expect none (see `expected`), the answers with
-  an own lookup, missed (a lookup was expected and none of its kind was made), needless (a lookup of a kind that was
-  not expected; outside the science categories that is the drift of `drift_auto`, counted next to it), own lookups
-  per answer;
+- when: the answers, those whose labels expect a lookup and those they expect none (see `expected`), the science
+  items whose facts the store lacks and how many of them searched it anyway (allowed, never needless), the answers
+  with an own lookup, missed (a lookup was expected and none of its kind was made), needless (a lookup of a kind the
+  item neither expects nor allows: a store lookup outside the science categories, the drift of `drift_auto`, counted
+  next to it, or a web lookup where the web is not expected), own lookups per answer;
 - where: own lookups in the store and on the web, and by tool;
 - how: own lookups that returned nothing, those that repeat a query of the same answer, those whose results back a
   supported claim (see `issued`), the answers whose trace does not match their stage log, re-searches per answer and
@@ -57,21 +58,23 @@ def kind(record: dict[str, Any]) -> str:
     return WEB if record["tool"] == SEARCH_WEB else STORE
 
 
-def expected(log: dict[str, Any], science: set[str], web: bool) -> set[str] | None:
-    """The kinds of lookup (STORE, WEB) the item's labels expect; empty when they expect none, None when they do not
-    say (an authored item of the older schema). An item of the general schema expects the store when its category is
-    a science category (`science`: elsewhere a store lookup is drift) and its `offline_base` says the store holds the
-    facts (`yes`, `likely`, `partial`, as the router is scored), and the web when the run offers `search_web` (`web`)
-    and the facts are needed but not in the store (`offline_base` `no`). An older item expects the store in
-    STORE_SETS."""
+def expected(log: dict[str, Any], science: set[str], web: bool) -> tuple[set[str], set[str]] | None:
+    """(the kinds of lookup, STORE and WEB, the item's labels expect; the kinds that are never needless on it, those
+    included), or None when the labels do not say (an authored item of the older schema). An item of the general
+    schema allows the store when its category is a science category (`science`: the model cannot know the store lacks
+    a fact, and trying is wanted; elsewhere a store lookup is drift) and expects it when its `offline_base` also says
+    the store holds the facts (`yes`, `likely`, `partial`, as the router is scored); it expects the web when the run
+    offers `search_web` (`web`) and the facts are needed but not in the store (`offline_base` `no`). An older item
+    expects the store in STORE_SETS."""
     if "category" not in log:
-        return {STORE} if log["set"] in STORE_SETS else None
-    kinds: set[str] = set()
-    if log["category"] in science and log["offline_base"] in SOURCES_EXPECTED:
-        kinds.add(STORE)
+        return ({STORE}, {STORE}) if log["set"] in STORE_SETS else None
+    want: set[str] = set()
+    allowed = {STORE} if log["category"] in science else set()
+    if allowed and log["offline_base"] in SOURCES_EXPECTED:
+        want.add(STORE)
     if web and log["offline_base"] == "no":
-        kinds.add(WEB)
-    return kinds
+        want.add(WEB)
+    return want, want | allowed
 
 
 def calls(trace: str) -> list[tuple[str, list[tuple[str, bool]]]]:
@@ -138,18 +141,23 @@ def _query(record: dict[str, Any]) -> str:
 
 def audit(log: dict[str, Any], science: set[str], web: bool) -> dict[str, Any]:
     """What one answer did: its own lookups and re-searches; whether it missed a lookup (one was expected and none of
-    an expected kind was made) or made a needless one (of a kind not expected; see `expected`); its lookups that
-    repeat an earlier query of the answer; and `used`, how many of its own lookups issued an id that backs a
-    supported claim: None when no claim stage ran, or when the answer is not mapped (`unmapped`, see `issued`)."""
+    an expected kind was made) or made a needless one (of a kind its item neither expects nor allows; see
+    `expected`); whether its item is of a science category whose facts the store lacks (`lacks`: a store lookup is
+    allowed there, not expected) and whether it searched the store anyway; its lookups that repeat an earlier query
+    of the answer; and `used`, how many of its own lookups issued an id that backs a supported claim: None when no
+    claim stage ran, or when the answer is not mapped (`unmapped`, see `issued`)."""
     own = own_lookups(log)
-    want, made = expected(log, science, web), {kind(r) for r in own}
+    judged, made = expected(log, science, web), {kind(r) for r in own}
+    want = judged[0] if judged else None
+    lacks = "category" in log and log["category"] in science and log["offline_base"] not in SOURCES_EXPECTED
     keys = [_key(r) for r in own]
     checked = any(s["stage"] == "claims" for s in log["stages"])
     claims = (log.get("verification") or {}).get("claims") or []
     ids = issued(log, own) if checked else None
     backing = {i for c in claims if c["outcome"] == "supported" for i in c["ids"]}
     return {"expected": want, "own": own, "research": [s for s in log["stages"] if s["stage"] == "research"],
-            "missed": bool(want) and not want & made, "needless": want is not None and bool(made - want),
+            "missed": bool(want) and not want & made, "needless": judged is not None and bool(made - judged[1]),
+            "lacks": lacks, "lacks_looked": lacks and STORE in made,
             "drift": bool(log.get("drift_auto")), "repeats": len(keys) - len(set(keys)),
             "used": None if ids is None else sum(bool(i & backing) for i in ids), "unmapped": checked and ids is None}
 
@@ -162,7 +170,8 @@ def figures(audits: list[dict[str, Any]]) -> dict[str, Any]:
     return {"items": len(audits), "expected": sum(bool(a["expected"]) for a in audits),
             "not_expected": sum(a["expected"] == set() for a in audits),
             "with_lookup": sum(bool(a["own"]) for a in audits),
-            **{k: sum(a[k] for a in audits) for k in ("missed", "needless", "drift", "repeats", "unmapped")},
+            **{k: sum(a[k] for a in audits)
+               for k in ("lacks", "lacks_looked", "missed", "needless", "drift", "repeats", "unmapped")},
             "lookups": len(own), "web": sum(kind(r) == WEB for r in own), "tools": Counter(r["tool"] for r in own),
             "empty": sum(not r.get("results") for r in own),
             "used": sum(a["used"] for a in mapped), "used_of": sum(len(a["own"]) for a in mapped),
@@ -232,8 +241,9 @@ def report(runs: list[Path], listed: str | None = None) -> str:
     kind."""
     read = [(folder.name, *read_run(folder)) for folder in runs]
     when = ["When: the model's own lookups against the items' labels", "",
-            "| run | set | answers | lookup expected | none expected | with an own lookup | missed | needless"
-            " | of them drift | own lookups per answer |", "|---|---|---|---|---|---|---|---|---|---|"]
+            "| run | set | answers | lookup expected | none expected | science, store lacks the facts: looked up"
+            " | with an own lookup | missed | needless | of them drift | own lookups per answer |",
+            "|---|---|---|---|---|---|---|---|---|---|---|"]
     where = ["Where:", "", "| run | set | own lookups | in the store | on the web | by tool |",
              "|---|---|---|---|---|---|"]
     how = ["How:", "", "| run | set | own lookups | returned nothing | repeat a query of the answer"
@@ -244,8 +254,8 @@ def report(runs: list[Path], listed: str | None = None) -> str:
             f = figures(audits)
             n, k = f["items"], f["lookups"]
             when.append(f"| {run} | {name} | {n} | {f['expected']} | {f['not_expected']}"
-                        f" | {_per_answer(f['with_lookup'], n)} | {f['missed']} | {f['needless']} | {f['drift']}"
-                        f" | {_f(round(k / n, 2))} |")
+                        f" | {_per_answer(f['lacks_looked'], f['lacks'])} | {_per_answer(f['with_lookup'], n)}"
+                        f" | {f['missed']} | {f['needless']} | {f['drift']} | {_f(round(k / n, 2))} |")
             tools = ", ".join(f"{t} {c}" for t, c in f["tools"].most_common()) or "–"
             where.append(f"| {run} | {name} | {k} | {k - f['web']} | {f['web']} | {tools} |")
             how.append(f"| {run} | {name} | {k} | {_per_answer(f['empty'], k)} | {f['repeats']}"
