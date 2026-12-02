@@ -664,7 +664,7 @@ async def run_one(agent: Agent | Bare, q: dict[str, Any], mode: str = "config", 
     answer = draft = trace = ""
     report: dict[str, Any] = {}
     timings: dict[str, float] = {}
-    error = finish = route = None
+    error = finish = route = history = None
     with stages.recording() as stage_log:  # every model call, tool call and check of this answer
         try:
             async for item in agent.run(messages):
@@ -678,6 +678,7 @@ async def run_one(agent: Agent | Bare, q: dict[str, Any], mode: str = "config", 
                 draft = item.get("draft", draft)
                 report = item.get("verification", report)
                 route = item.get("route", route)
+                history = item.get("history", history)
                 finish = item.get("finish_reason", finish)
         except (UpstreamError, httpx.HTTPError) as e:
             error = str(e)
@@ -694,6 +695,7 @@ async def run_one(agent: Agent | Bare, q: dict[str, Any], mode: str = "config", 
         "reasoning": trace,
         "verification": report,
         "route": route,  # the router's route (haisenberg.router); None: the router off, the bare arm, a refusal
+        "history": history,  # earlier messages given and kept (keep_conversation); None: off, the bare arm, a refusal
         "timings": timings,
         "model_calls": agent.llm.calls - calls,
         "chars": {"reasoning": len(trace), "draft": len(draft), "answer": len(answer)},

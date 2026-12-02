@@ -27,7 +27,7 @@ from typing import Any
 
 from .config import Config, PromptPart, ThinkingBudgetConfig, ToolCallMarkup
 from .evidence import _LOOKALIKE, Evidence, Settled, listed_items
-from .llm import LLMClient, estimate_tokens
+from .llm import LLMClient, UpstreamError, estimate_tokens, safe_prefix, safe_tokens
 from .router import Route, Router
 from .tools import CALC_TOOLS, CALCULATE, COMPUTE, Knowledge, Sources
 from .verifier import Verification, Verifier, calculator_results, read_numbers, strip_cites
@@ -87,6 +87,7 @@ class _Reply:
     content: str = ""
     calls: dict[int, _Call] = field(default_factory=dict)
     finish: str | None = None
+    prompt_tokens: int | None = None  # the stream's usage, when the backend sent one
 
     def add_fragment(self, frag: dict[str, Any]) -> None:
         call = self.calls.setdefault(frag.get("index", len(self.calls)), _Call())
@@ -146,6 +147,10 @@ class Agent:
         self.context = cfg.context_tokens
         self.max_tokens = cfg.model_backend.max_tokens  # per call without a thinking budget (and with field "")
         self.chars_per_token = cfg.model_backend.chars_per_token
+        self.keep = self.policy.keep_conversation  # the budget keeps the conversation (_share, _estimate, the retry)
+        self.usage = cfg.model_backend.usage_request if self.keep else {}  # merged into the reasoner's calls
+        self.too_long = re.compile(cfg.model_backend.too_long_error)
+        self.heads: dict[tuple[str, tuple[str, ...]], int] = {}  # head -> the smallest prompt_tokens reported with it
         self.markup = _Markup(self.policy.tool_call_markup) if self.policy.text_tool_calls else None
         self.evidence = Evidence(cfg, llm, checks=self.verifier is not None) if cfg.evidence.enabled else None
         self.min_items = cfg.evidence.min_items  # named items that make the whole list (listed_items)
@@ -200,25 +205,45 @@ class Agent:
             result, lines, _ = self.knowledge.run(fn["name"], fn["arguments"], sources)
         shown = "".join(f"- {line}\n" for line in lines) + "\n"
         message = {"role": "tool", "tool_call_id": call["id"], "content": ""}
-        room = int((budget - self._estimate([*messages, message], tools)) * self.chars_per_token)
-        fits = len(result) <= room
+        if self.keep:  # the room by the safe count: the longest start of the result that it counts within the room
+            left = budget - self._estimate([*messages, message], tools)
+            fits = left >= 0 and len(safe_prefix(result, left, self.chars_per_token)) == len(result)
+            if not fits:
+                left = budget - self._estimate([*messages, {**message, "content": CUT_NOTE}], tools)
+                result = safe_prefix(result, left, self.chars_per_token) + CUT_NOTE
+        else:
+            room = int((budget - self._estimate([*messages, message], tools)) * self.chars_per_token)
+            fits = len(result) <= room
+            if not fits:
+                result = result[: max(0, room - len(CUT_NOTE))] + CUT_NOTE
         if not fits:
-            result = result[: max(0, room - len(CUT_NOTE))] + CUT_NOTE
             shown += "- (result shortened to fit the context; no more lookups)\n\n"
         messages.append({**message, "content": result})
         return shown, fits
 
-    def _estimate(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
-        """Prompt tokens of a call with these messages, counting the tools offered in the answer."""
-        return estimate_tokens(messages, self.chars_per_token, tools)
+    def _estimate(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], strict: bool = False) -> int:
+        """Prompt tokens of a call with these messages, counting the tools offered in the answer. With
+        keep_conversation: the head (the system message, if the messages start with one, and the tools) as the
+        smaller of its safe count and the smallest prompt the backend reported with it, the rest by the safe count,
+        or with `strict` (after a refusal for length) every character of the rest as one token."""
+        if not self.keep:
+            return estimate_tokens(messages, self.chars_per_token, tools)
+        n = 1 if messages and messages[0]["role"] == "system" else 0
+        head = safe_tokens(messages[:n], self.chars_per_token, tools)
+        if (measured := self.heads.get(_head(messages[:n], tools))) is not None:
+            head = min(head, measured)
+        rest = messages[n:]
+        return head + (estimate_tokens(rest, 1) if strict else safe_tokens(rest, self.chars_per_token))
 
     def _fit_history(self, head: list[dict[str, Any]], history: list[dict[str, Any]],
-                     budget: int, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                     budget: int, tools: list[dict[str, Any]], strict: bool = False) -> list[dict[str, Any]]:
         """Drop the oldest turns until the system message (`head`, empty without one) + history use at most half
         of the prompt budget (the rest is for tool results); what remains starts with a user message, and the last
-        message is always kept."""
+        message is always kept. With keep_conversation the share follows the tools offered (_share); `strict` keeps
+        the half and counts every character of the history as one token."""
         history = list(history)
-        while len(history) > 1 and self._estimate([*head, *history], tools) > budget // 2:
+        room = _share(budget, tools) if self.keep and not strict else budget // 2
+        while len(history) > 1 and self._estimate([*head, *history], tools, strict) > room:
             history.pop(0)
             while len(history) > 1 and history[0]["role"] != "user":
                 history.pop(0)
@@ -243,7 +268,8 @@ class Agent:
             thinking = {"max_tokens": unscaled_room(tb, self.max_tokens)}
         budget = self.context - thinking.get("max_tokens", self.max_tokens)  # prompt tokens a reasoner call may use
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}] if system.strip() else []
-        turns = self._fit_history(list(messages), history, budget, tools)
+        head = list(messages)  # the system message, if any
+        turns = self._fit_history(head, history, budget, tools)
         messages += turns
         need = self._estimate(messages, tools)
         if scaled and need > budget:  # a long question: think less, down to min_tokens, rather than refuse it
@@ -260,13 +286,13 @@ class Agent:
         sources = Sources()
         calc_rounds = self.policy.max_calc_rounds
         calc_only = [t for t in tools if t["function"]["name"] in CALC_TOOLS] if calc_rounds else []
-        rounds, calcs, room_left, ask_again = 0, 0, True, False
+        rounds, calcs, room_left, ask_again, refitted = 0, 0, True, False, False
         while True:
             lookups_left = rounds < self.policy.max_search_depth
             calcs_left = bool(calc_only) and calcs < calc_rounds
             may_call = bool(tools) and room_left and (lookups_left or calcs_left)
             offered = tools if lookups_left or not calc_only else calc_only  # lookups used up: the calculator alone
-            fields: dict[str, Any] = {"tools": offered} if tools else {}
+            fields: dict[str, Any] = {**self.usage, **({"tools": offered} if tools else {})}  # the retry's too
             if tools and not may_call:
                 fields["tool_choice"] = "none"
             if (prompt := self._estimate(messages, tools)) > budget:  # only by the few chars of a cut note
@@ -276,8 +302,21 @@ class Agent:
             try:
                 async for delta in call:
                     yield delta
+            except UpstreamError as e:  # raised before the first chunk: nothing of this call was yielded
+                if not (self.keep and not refitted and rounds == calcs == 0 and e.status in (400, 413)
+                        and self.too_long.search(e.message)):
+                    raise
+                refitted = True  # refused for length: once more, every character of the history counted as a token
+                turns = self._fit_history(head, history, budget, tools, strict=True)
+                messages = [*head, *turns]
+                continue
             finally:
                 await call.aclose()
+            if self.keep and reply.prompt_tokens and "tool_choice" not in fields:
+                # a real prompt holds its head, so the smallest one reported bounds it (not after tool_choice "none":
+                # a backend may leave the tools out of such a prompt)
+                key = _head(head, fields.get("tools", []))
+                self.heads[key] = min(reply.prompt_tokens, self.heads.get(key, reply.prompt_tokens))
             calls = reply.tool_calls() if may_call else []
             cut = final = False
             if not calls and self.markup:
@@ -305,6 +344,13 @@ class Agent:
                 yield {"reasoning_content": shown}
             if final:
                 break
+        if self.keep:  # the earlier messages sent, after the rounds like the route (for in-process callers) and a line
+            given = max((i for i, m in enumerate(history) if m["role"] == "user"), default=len(history))
+            kept = max(0, given - (len(history) - len(turns)))  # the history is trimmed from its start
+            yield {"history": {"given": given, "kept": kept}}  # the server forwards only text fields
+            if kept < given:
+                yield {"reasoning_content": f"\n\n> history: {given - kept} of {given} earlier messages left out"
+                                            " (context budget)\n"}
         if route is not None:  # after the rounds too: the first item stays the reasoner's (its reasoning or failure)
             yield {"route": route.item()}  # for in-process callers (evals); the server forwards only text fields
             yield {"reasoning_content": route.line()}
@@ -407,6 +453,8 @@ class Agent:
                 for frag in delta.get("tool_calls") or []:
                     reply.add_fragment(frag)
                 reply.finish = choice.get("finish_reason") or reply.finish
+                if isinstance(usage := chunk.get("usage"), dict) and isinstance(n := usage.get("prompt_tokens"), int):
+                    reply.prompt_tokens = n if n > 0 else None  # OpenAI: in the last chunk, when the request asked
         finally:
             await stream.aclose()
 
@@ -422,6 +470,22 @@ def _sendable(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             out.append({**c, "function": {**c["function"], "arguments": "{}"}})
     return out
+
+
+def _share(budget: int, tools: list[dict[str, Any]]) -> int:
+    """Prompt tokens the system message and the history may use with keep_conversation: half of the budget when a
+    knowledge tool is offered (its results need the rest), seven eighths when only calculator tools are, all of it
+    when none is."""
+    names = {t["function"]["name"] for t in tools}
+    if names - set(CALC_TOOLS):
+        return budget // 2
+    return budget * 7 // 8 if names else budget
+
+
+def _head(system: list[dict[str, Any]], tools: list[dict[str, Any]]) -> tuple[str, tuple[str, ...]]:
+    """A head's signature: the text of the system message (none: no head message) and the names of the tools."""
+    names = tuple(t["function"]["name"] for t in tools)
+    return json.dumps([m.get("content") for m in system], ensure_ascii=False), names
 
 
 def _fate(written: list[dict[str, Any]], calc: list[dict[str, Any]]) -> str:
