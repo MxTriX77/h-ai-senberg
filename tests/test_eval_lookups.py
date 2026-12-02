@@ -20,6 +20,11 @@ def call(tool, query, results, stage="tool"):
             "arguments": json.dumps({"query": query}), "results": results}
 
 
+def web(query, results):
+    """A web search the answer was offered: its record has the cache misses (tools.Knowledge.run_web)."""
+    return call("search_web", query, results) | {"misses": 0}
+
+
 def log(iid, *records, **over):
     """The log of a general item whose answer made one reasoner call and then these stage records; `offline_base`
     and `prompt` go to the item, every other keyword to the log."""
@@ -27,12 +32,14 @@ def log(iid, *records, **over):
     return general_log(it, stages=[REASONER, *records], **over)
 
 
-def write(folder, logs, tools=TOOLS):
-    """A run folder with these logs and a manifest naming the tools offered and the science categories."""
+def write(folder, logs, tools=TOOLS, science=SCIENCE, layers=None):
+    """A run folder with these logs and a manifest naming the tools offered, the science categories (none: no
+    `evals`) and the layers."""
     (folder / "items").mkdir(parents=True)
     for r in logs:
         (folder / "items" / f"{r['id']}.json").write_text(json.dumps(r), encoding="utf-8")
-    man = {"run_id": folder.name, "mode": "config", "tools": tools, "evals": {"science_categories": sorted(SCIENCE)}}
+    man = {"run_id": folder.name, "mode": "config", "tools": tools, **({"layers": layers} if layers else {}),
+           **({"evals": {"science_categories": sorted(science)}} if science is not None else {})}
     (folder / "manifest.json").write_text(json.dumps(man), encoding="utf-8")
     return folder
 
@@ -67,19 +74,19 @@ def test_missed_needless_and_empty_lookups(tmp_path):
         "items": 6, "expected": 2, "not_expected": 4, "lacks": 2, "lacks_looked": 1, "with_lookup": 3, "missed": 1,
         "needless": 1, "drift": 1, "lookups": 4, "empty": 3, "repeats": 1}
     text = report([write(tmp_path / "run-s", logs)])
-    assert "- run-s: 6 answers (1 failed upstream, left out); tools offered: search_knowledge," in text
+    assert "- run-s: 6 answers; left out: 1 failed upstream; tools offered: search_knowledge," in text
     assert "| run-s | all | 6 | 2 | 4 | 1 of 2 | 3 of 6 | 1 | 1 | 1 | 0.67 |" in text
     assert "| run-s | science | 4 | 2 | 2 | 1 of 2 | 2 of 4 | 1 | 0 | 0 | 0.5 |" in text
     assert "| run-s | coding | 1 | 0 | 1 | – | 1 of 1 | 0 | 1 | 1 | 2 |" in text
     assert "| run-s | all | 4 | 4 | 0 | search_knowledge 3, lookup_constant 1 |" in text  # where
-    assert "| run-s | all | 4 | 3 of 4 | 1 | – | 0 | 0 | – |" in text  # how: no claim stage, no re-search
+    assert "| run-s | all | 4 | 3 of 4 | 1 | – | – | 0 | 0 | – |" in text  # how: no claim stage, no re-search
     assert "| run-s | chat |" not in text
 
 
 def test_the_web_is_expected_where_the_store_lacks_the_facts(tmp_path):
-    logs = [log("facts-dev-001", call("search_web", "longest river in Europe", 3), offline_base="no"),
+    logs = [log("facts-dev-001", web("longest river in Europe", 3), offline_base="no"),
             log("facts-dev-002", call("search_knowledge", "longest river", 0), offline_base="no", drift_auto=True),
-            log("science-dev-001", call("search_web", "ethanol", 2), offline_base="yes"),
+            log("science-dev-001", web("ethanol", 2), offline_base="yes"),
             log("science-dev-002", call("search_knowledge", "tea brewing time", 0), offline_base="no")]
     rows = {r["id"]: audit(r, SCIENCE, True) for r in logs}
     assert rows["facts-dev-001"]["expected"] == {"web"}
@@ -93,20 +100,39 @@ def test_the_web_is_expected_where_the_store_lacks_the_facts(tmp_path):
     assert "| run-w | all | 4 | 2 | 2 | search_web 2, search_knowledge 2 |" in text
 
 
-def test_a_run_without_an_answer_in_its_stage_log_is_skipped(tmp_path, capsys):
+def test_a_refused_web_search_is_no_lookup():
+    refused = call("search_web", "longest river", 0)  # not offered: the store's tools refused it, no `misses`
+    searched = web("longest river", 3)
+    assert own_lookups(log("facts-dev-001", refused, searched, offline_base="no")) == [searched]
+    alone = audit(log("facts-dev-002", refused, offline_base="no"), SCIENCE, False)
+    assert alone["own"] == [] and not (alone["missed"] or alone["needless"])
+
+
+def test_runs_and_logs_that_cannot_be_read(tmp_path, capsys):
     old = write(tmp_path / "run-old", [item_log("i1", {"A1": True})])
     replay = write(tmp_path / "run-replay", [log("science-dev-002", offline_base="yes")
                                              | {"stages": [call("search_knowledge", "x", 0, "research")]}])
+    unset = write(tmp_path / "run-unset", [log("science-dev-001", offline_base="yes")], science=None)
     new = write(tmp_path / "run-new", [log("science-dev-001", offline_base="yes")])
-    text = report([old, replay, new])
+    text = report([old, replay, unset, new])
     assert "- run-old: no stage log, skipped" in text and "| run-old |" not in text
     assert "- run-replay: its stage log holds no answer of the model (the checks replayed), skipped" in text
-    assert "| run-replay |" not in text
+    assert "- run-unset: no evals.science_categories in its manifest, skipped" in text
+    assert "| run-replay |" not in text and "| run-unset |" not in text
     assert "| run-new | all | 1 | 1 | 0 | – | 0 of 1 | 1 | 0 | 0 | 0 |" in text
     assert main([str(old)]) == 0
     out = capsys.readouterr().out
     assert "no stage log, skipped" in out and "| run |" not in out  # nothing to tabulate
     assert main([str(tmp_path / "no-such-run")]) == 1
+    broken = log("science-dev-002", offline_base="yes")
+    del broken["messages"]
+    mixed = write(tmp_path / "run-b", [log("science-dev-001", offline_base="yes"), broken,
+                                       item_log("i1", {"A1": True})], tools=[])
+    (mixed / "items" / "zz-cut.json").write_text('{"id": "zz', encoding="utf-8")  # not JSON
+    text = report([mixed])
+    assert ("- run-b: 1 answers; left out: 0 failed upstream, 1 without a stage log, 2 malformed; no tools offered:"
+            " every expected lookup is missed; science categories: procedure, science") in text
+    assert "| run-b | all | 1 | 1 | 0 | – | 0 of 1 | 1 | 0 | 0 | 0 |" in text
 
 
 def test_a_routed_run_is_split_by_route(tmp_path):
@@ -121,6 +147,8 @@ def test_a_routed_run_is_split_by_route(tmp_path):
     assert "| run-r | route: facts, not sources | 1 | 0 | 1 | – | 0 of 1 | 0 | 0 | 0 | 0 |" in text
     assert "| run-r | route: chat | 1 |" in text and "| run-r | route: fallback | 1 |" in text
     assert "| run-r | all | 5 | 2 | 3 | – | 1 of 5 | 1 | 0 | 0 | 0.2 |" in text
+    recorded = report([write(tmp_path / "run-o", logs[:1], layers={"router": True, "route_apply": False})])
+    assert "| run-o | route: sources (route recorded, not applied) | 1 |" in recorded
     unrouted = report([write(tmp_path / "run-u", [log("science-dev-001", offline_base="yes")])])
     assert "| run-u | all |" in unrouted and "route:" not in unrouted
 
@@ -131,27 +159,31 @@ TRACE = ("Let me look.\n\n\n> search_knowledge(query=\"ethanol\")\n- [S1] Ethano
          "Again.\n\n\n> search_knowledge(query=\"ethanol boiling point\")\n- [S1] Ethanol (shown above)\n"
          "- [S2] Boiling point\n\n\nDraft answer:\nEthanol boils at 78 °C [S2].\n\nVerification: 2 claims\n\n"
          "> search_knowledge(query=\"Ethanol is a liquid.\")  [re-search C2]\n- [S3] Liquid\n- C2 judge: supports S3\n")
+AGAIN = TRACE.replace("[re-search C2]\n- [S3] Liquid", "[re-search C1]\n- [S1] Ethanol (shown above)")  # found again
 
 
-def mapped(claims, results=(1, 2), checked=True):
-    """An answer with two own lookups (the second shows S1 again and issues S2) and a re-search that issues S3."""
+def mapped(claims, results=(1, 2), checked=True, trace=TRACE):
+    """An answer with two own lookups (the second shows S1 again and issues S2) and a re-search (in TRACE: of C2, and
+    it issues S3)."""
     return log("science-dev-001", call("search_knowledge", "ethanol", results[0]),
                call("search_knowledge", "ethanol boiling point", results[1]), *([CLAIMS] if checked else []),
                call("search_knowledge", "Ethanol is a liquid.", 1, "research"),
-               offline_base="yes", reasoning=TRACE, verification={"claims": claims})
+               offline_base="yes", reasoning=trace, verification={"claims": claims})
 
 
 def test_an_id_belongs_to_the_lookup_that_issued_it(tmp_path):
-    assert calls(TRACE) == [("search_knowledge", [("S1", True)]),
-                            ("search_knowledge", [("S1", False), ("S2", True)])]  # the re-search is left out
+    assert calls(TRACE) == [("search_knowledge", None, [("S1", True)]),
+                            ("search_knowledge", None, [("S1", False), ("S2", True)]),
+                            ("search_knowledge", 2, [("S3", True)])]  # the re-search of C2
     second = mapped([{"outcome": "supported", "ids": ["S2"]}, {"outcome": "supported", "ids": ["S3"]}])
     assert issued(second, own_lookups(second)) == [{"S1"}, {"S2"}]
     a = audit(second, SCIENCE, False)
-    assert (a["used"], a["unmapped"]) == (1, False)  # the second lookup's id backs a claim; S3 is the re-search's
+    assert (a["used"], a["via_research"], a["supported"], a["unmapped"]) == (1, 1, 2, False)  # S3: C2's re-search
     first = audit(mapped([{"outcome": "supported", "ids": ["S1"]}, {"outcome": "unverified", "ids": []}]), SCIENCE,
                   False)
     assert first["used"] == 1  # S1, shown again by the second lookup, was issued by the first
-    corrected = audit(mapped([{"outcome": "corrected", "ids": ["S2"]}]), SCIENCE, False)
+    corrected = audit(mapped([{"outcome": "corrected", "ids": ["S2"]}, {"outcome": "unverified", "ids": []}]),
+                      SCIENCE, False)
     assert corrected["used"] == 0  # only a supported claim counts
     wrong = mapped([{"outcome": "supported", "ids": ["S2"]}], results=(1, 3))
     assert issued(wrong, own_lookups(wrong)) is None  # the trace does not match the stage log: not mapped
@@ -159,9 +191,25 @@ def test_an_id_belongs_to_the_lookup_that_issued_it(tmp_path):
     unchecked = audit(mapped([], checked=False), SCIENCE, False)
     assert (unchecked["used"], unchecked["unmapped"]) == (None, False)  # no claim stage: nothing to back
     text = report([write(tmp_path / "run-m", [second])])
-    assert "| run-m | all | 2 | 0 of 2 | 0 | 1 of 2 | 0 | 1 | 0 of 1 |" in text
+    assert "| run-m | all | 2 | 0 of 2 | 0 | 1 of 2 | 1 of 2 | 0 | 1 | 0 of 1 |" in text
     text = report([write(tmp_path / "run-x", [wrong])])
-    assert "| run-x | all | 2 | 0 of 2 | 0 | – | 1 | 1 | 0 of 1 |" in text
+    assert "| run-x | all | 2 | 0 of 2 | 0 | – | – | 1 | 1 | 0 of 1 |" in text
+
+
+def test_an_id_a_claims_own_re_search_found_again_is_the_verifiers(tmp_path):
+    claims = [{"outcome": "supported", "ids": ["S1"]}, {"outcome": "unverified", "ids": []}]
+    found = mapped(claims, trace=AGAIN)  # C1 was supported only after its re-search showed S1 again
+    a = audit(found, SCIENCE, False)
+    assert (a["used"], a["via_research"], a["supported"], a["unmapped"]) == (0, 1, 1, False)
+    numbered = audit(mapped([{"n": 1, **claims[0]}, {"n": 2, **claims[1]}], trace=AGAIN), SCIENCE, False)
+    assert (numbered["used"], numbered["via_research"]) == (0, 1)  # the same with the claims' own numbers
+    other = audit(mapped([{"outcome": "unverified", "ids": []}, {"outcome": "supported", "ids": ["S1"]}], trace=AGAIN),
+                  SCIENCE, False)
+    assert (other["used"], other["via_research"]) == (1, 0)  # C2 cites it: C1's re-search does not take it away
+    lost = audit(mapped(claims[:1], trace=AGAIN), SCIENCE, False)  # 1 claim in the report, 2 in the trace, no `n`
+    assert (lost["used"], lost["unmapped"]) == (None, True)
+    text = report([write(tmp_path / "run-v", [found])])
+    assert "| run-v | all | 2 | 0 of 2 | 0 | 0 of 2 | 1 of 1 | 0 | 1 | 0 of 1 |" in text
 
 
 def test_ids_out_of_order_are_not_mapped():
