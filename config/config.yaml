@@ -819,6 +819,24 @@ embedding:                                 # the embedding model of the dense st
       threads: "${EMBED_THREADS:-4}"
       log-file: "${EMBED_LOG_FILE:-}"
 
+web:                                       # web evidence (D-066): search, page fetch, passages, cache; nothing in the answer
+                                           # pipeline reads it yet (`uv run haisenberg-web search QUERY` tries it)
+  provider: "${WEB_PROVIDER:-searxng}"     # the search adapter, one of providers
+  providers:                               # adapter name -> its settings (checked by the adapter)
+    searxng:                               # a self-hosted SearXNG; its settings.yml must list json under search.formats
+      url: "${SEARXNG_URL:-http://127.0.0.1:8888}"   # the instance, asked at /search
+      params: {}                           # extra query parameters, e.g. {language: en, categories: general}
+  mode: "${WEB_MODE:-live}"                # live: the cache first, else the network; replay: the cache only, a miss gives nothing
+  cache_dir: "${DATA_DIR:-data}/web_cache" # searches and fetched pages with their dates; never expires (delete it to fetch again)
+  results: 8                               # results asked of the provider per search
+  pages: 3                                 # result pages fetched per search; a skipped page is replaced by the next result
+  passages: 4                              # passages returned per search: best share of the query's words first, those
+                                           # under retrieval.min_term_share dropped
+  passage_chars: 1200                      # longest passage (as retrieval.layer2_chunk_chars; its own key to tune apart)
+  timeout_s: 10                            # one page fetch, redirects included
+  max_bytes: 2000000                       # a larger page is skipped
+  user_agent: "h-ai-senberg web evidence (local research assistant)"   # sent with every request; no cookies, no referrer
+
 ui:
   dist_dir: "ui/dist"                      # built by scripts/build_ui.py
   settings: {}                             # WebUI defaults, served as /props ui_settings

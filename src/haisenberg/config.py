@@ -509,6 +509,44 @@ class EvalsConfig(_Section):
     python_tests: PythonTestsConfig
 
 
+class WebConfig(_Section):
+    """The web evidence plug-in (haisenberg.web): a search provider, the page fetch's limits and the cache. Nothing in
+    the answer pipeline reads it yet."""
+
+    providers: dict[str, dict[str, Any]]  # adapter name -> its settings, checked by the adapter (haisenberg.web.search)
+    provider: str  # the adapter in use, one of providers (declared after them: its check reads them)
+    mode: Literal["live", "replay"]  # replay: only what the cache holds, no request leaves the machine
+    cache_dir: Path  # searches and fetched pages
+    results: PositiveInt  # results asked of the provider per search
+    pages: PositiveInt  # pages fetched per search
+    passages: PositiveInt  # passages returned per search
+    passage_chars: PositiveInt  # longest passage
+    timeout_s: PositiveFloat  # one page fetch, redirects included
+    max_bytes: PositiveInt  # one page fetch
+    user_agent: str  # sent with every request
+
+    @field_validator("provider")
+    @classmethod
+    def _provider(cls, v: str, info) -> str:
+        if "providers" in info.data and v not in info.data["providers"]:
+            raise ValueError(f"{v!r} is not one of {sorted(info.data['providers'])}")
+        return v
+
+    @field_validator("pages")
+    @classmethod
+    def _pages(cls, v: int, info) -> int:
+        if "results" in info.data and v > info.data["results"]:
+            raise ValueError(f"{v} is more than results ({info.data['results']})")
+        return v
+
+    @field_validator("user_agent")
+    @classmethod
+    def _not_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be empty")
+        return v
+
+
 class UiConfig(_Section):
     dist_dir: Path
     settings: dict[str, Any] = {}
@@ -526,6 +564,7 @@ class Config(_Section):
     evals: EvalsConfig
     llama_server: LlamaServerConfig
     embedding: EmbeddingConfig
+    web: WebConfig
     ui: UiConfig
 
     _root: Path = PrivateAttr()
@@ -584,6 +623,7 @@ class Config(_Section):
 _PATH_FIELDS = [
     ("retrieval", "raw_dir"),
     ("llama_server", "model_path"),
+    ("web", "cache_dir"),
     ("ui", "dist_dir"),
 ]
 
