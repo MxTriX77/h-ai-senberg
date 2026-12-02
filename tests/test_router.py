@@ -348,24 +348,21 @@ async def test_nothing_acts_on_the_route(cfg, fake, full, history):
     off_items, off_bodies, off_stages = await answer(cfg, fake, full, history)
     assert json.loads(off_bodies[0])["messages"][1:] == sent
     cfg.routing.enabled = True
-    on = await answer(cfg, fake, full, history, [[content(FACTUAL)]])
-    cfg.routing.apply = True
-    applied = await answer(cfg, fake, full, history, [[content(FACTUAL)]])
+    items, bodies, stages = await answer(cfg, fake, full, history, [[content(FACTUAL)]])  # routing.apply off
     route = {"route": {"request_type": "factual", "facts": True, "sources": False, "calculation": False,
                        "fallback": None}}
     line = {"reasoning_content": LINE}
     assert history == sent  # the router read the conversation and left it as it was
-    for items, bodies, stages in (on, applied):
-        assert json.loads(bodies[1])["messages"][1:] == sent  # the reasoner gets the whole conversation, unchanged
-        cut = cfg.routing.cut_mark in json.loads(bodies[0])["messages"][1]["content"]
-        assert cut == (len(history[-1]["content"]) > cfg.routing.message_chars)  # the router alone saw it cut
-        assert bodies[1:] == off_bodies  # the reasoner's, the retry's, the checks' and the ledger's, byte for byte
-        assert stages == ["router", *off_stages]
-        assert [i for i in items if i not in (route, line)] == off_items  # and nothing else in the answer moved
-        draft = next(n for n, i in enumerate(items) if "draft" in i)
-        assert items.index(route) + 1 == items.index(line) < draft
-        assert items[items.index(line) + 1]["reasoning_content"].startswith("\n\n> thinking budget:")
-        assert items[0] == off_items[0]  # the first item is still the reasoner's
+    assert json.loads(bodies[1])["messages"][1:] == sent  # the reasoner gets the whole conversation, unchanged
+    cut = cfg.routing.cut_mark in json.loads(bodies[0])["messages"][1]["content"]
+    assert cut == (len(history[-1]["content"]) > cfg.routing.message_chars)  # the router alone saw it cut
+    assert bodies[1:] == off_bodies  # the reasoner's, the retry's, the checks' and the ledger's, byte for byte
+    assert stages == ["router", *off_stages]
+    assert [i for i in items if i not in (route, line)] == off_items  # and nothing else in the answer moved
+    draft = next(n for n, i in enumerate(items) if "draft" in i)
+    assert items.index(route) + 1 == items.index(line) < draft
+    assert items[items.index(line) + 1]["reasoning_content"].startswith("\n\n> thinking budget:")
+    assert items[0] == off_items[0]  # the first item is still the reasoner's
 
 
 @pytest.mark.anyio

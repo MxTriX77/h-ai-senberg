@@ -312,7 +312,8 @@ class Agent:
             tried = [("the draft", text, cut, reply)]
             for name in ("the retry", "the answer after its calculation"):
                 ask.append({"role": "user", "content": self.policy.answer_retry_prompt})
-                room = self.context - self._estimate(ask, tools)  # the retry has no budget: max_tokens as configured, if it fits
+                # the retry has no budget: max_tokens as configured, if it fits
+                room = self.context - self._estimate(ask, tools)
                 if fields.get("max_tokens", self.max_tokens) > room:
                     fields["max_tokens"] = room
                 retry = _Reply()
@@ -334,7 +335,8 @@ class Agent:
                 for c in calc:
                     fn = c["function"]
                     yield {"reasoning_content": f"\n\n> {fn['name']}({_show_args(fn['arguments'])})\n"}
-                    yield {"reasoning_content": self._run_tool(ask, c, sources, self.context - self.max_tokens, tools)[0]}
+                    shown, _ = self._run_tool(ask, c, sources, self.context - self.max_tokens, tools)
+                    yield {"reasoning_content": shown}
             name, text, cut, reply = tried[-1]
             if not text:
                 yield {"reasoning_content": "\n\n> no answer on the retry\n"}
