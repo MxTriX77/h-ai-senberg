@@ -5,7 +5,8 @@ headings (h2-h6; h1 is the page title; a heading ends with the `section` element
 example box) and cuts the text into blocks at block-level elements. Math is written as
 its TeX (`alttext`); tables, figures, reference markers, scripts, styles and elements with a SKIP_CLASSES class are
 left out, and so are sections headed by one of STOP_HEADINGS. With `root_class`, only text inside an element of
-that class is kept (Stack Exchange post bodies).
+that class is kept (Stack Exchange post bodies); with `root_tags`, only text inside the first element of one of these
+tags, when the page has one (a web page's `article` or `main`).
 """
 
 from __future__ import annotations
@@ -37,10 +38,12 @@ class Block:
 
 
 class _Walker(HTMLParser):
-    def __init__(self, root_class: str | None):
+    def __init__(self, root_class: str | None, root_tags: frozenset[str] = frozenset()):
         super().__init__(convert_charrefs=True)
         self.blocks: list[Block] = []
         self._root_class = root_class
+        self._root_tags = root_tags
+        self._rooted = False  # a root element was entered (root_tags: later ones are not roots)
         self._root: list = [None, 0]  # [tag, depth] of the root element we are in; tag None: outside
         self._skip: list = [None, 0]  # [tag, depth] of the element whose content is dropped
         self._math_pending = False  # inside a math element whose TeX is not emitted yet
@@ -52,7 +55,8 @@ class _Walker(HTMLParser):
         self._buf: list[str] = []
 
     def _collecting(self) -> bool:
-        return not self._stop and (self._root_class is None or self._root[0] is not None)
+        limited = self._root_class is not None or self._root_tags
+        return not self._stop and (not limited or self._root[0] is not None)
 
     def _flush(self) -> None:
         text = " ".join("".join(self._buf).split())
@@ -78,9 +82,9 @@ class _Walker(HTMLParser):
             return
         if self._root[0] == tag:
             self._root[1] += 1
-        elif self._root[0] is None and self._root_class in classes:
+        elif self._root[0] is None and (self._root_class in classes or tag in self._root_tags and not self._rooted):
             self._flush()
-            self._root = [tag, 1]
+            self._root, self._rooted = [tag, 1], True
             return
         if tag == "span" and "mwe-math-element" in classes:
             self._skip, self._math_pending = ["span", 1], True
@@ -134,12 +138,15 @@ class _Walker(HTMLParser):
             self._emit(data)
 
 
-def blocks(html: str, root_class: str | None = None) -> list[Block]:
-    """The page's text blocks in reading order, each with the headings above it."""
-    w = _Walker(root_class)
+def blocks(html: str, root_class: str | None = None, root_tags: tuple[str, ...] = ()) -> list[Block]:
+    """The page's text blocks in reading order, each with the headings above it. With `root_tags`, a page without an
+    element of one of them keeps all its text."""
+    w = _Walker(root_class, frozenset(root_tags))
     w.feed(html)
     w.close()
     w._flush()
+    if root_tags and not w._rooted:
+        return blocks(html, root_class)
     return w.blocks
 
 
