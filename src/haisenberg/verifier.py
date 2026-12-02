@@ -14,7 +14,7 @@ import re
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -28,6 +28,9 @@ from .l1.units import parse_unit, read_unit, same_unit
 from .llm import LLMClient, UpstreamError, estimate_tokens
 from .stages import CHECK, MODEL, stage
 from .tools import SEARCH, Knowledge, Source, Sources, term_share
+
+if TYPE_CHECKING:  # router.py imports this module
+    from .router import Route
 
 log = logging.getLogger(__name__)
 
@@ -1308,10 +1311,13 @@ class Verifier:
         self.budget = cfg.context_tokens - judge_max  # prompt tokens a judge call may use
         self.chars_per_token = cfg.model_backend.chars_per_token
 
-    async def verify(self, question: str, draft: str, sources: Sources,
-                     calculated: Sequence[float] = ()) -> AsyncIterator[dict | Verification]:
+    async def verify(self, question: str, draft: str, sources: Sources, calculated: Sequence[float] = (),
+                     route: Route | None = None) -> AsyncIterator[dict | Verification]:
         """Yield reasoning deltas while checking, then the Verification. `calculated`: the numbers the answer's
-        calculator calls returned (results of the answer, like the ones its written arithmetic states)."""
+        calculator calls returned (results of the answer, like the ones its written arithmetic states). `route`: the
+        answer's applying route, None without one; a route that does not check claims (Route.checks_claims) skips
+        the domain checkers and the claim stage."""
+        subjects = route is None or route.checks_claims()  # the checks that belong to the store's subjects run
         arithmetic, checked, lines, carried = [], 0, [], []
         task = question if self.cfg.keep_quotes else ""
         args = (self.cfg.arithmetic_rel_tol, self.cfg.arithmetic_prefixes, task, self.cfg.arithmetic_strict_parse,
@@ -1343,7 +1349,7 @@ class Verifier:
                                  for a in lines))
         arithmetic += lines
         checks: list[dict[str, Any]] = []
-        if self.cfg.checkers:
+        if self.cfg.checkers and subjects:
             with stage("checkers", CHECK):
                 draft, checks = run_checkers(draft, self.cfg.checkers, question, self.cfg.keep_quotes,
                                              self.cfg.checkers_clear_only)
@@ -1357,7 +1363,7 @@ class Verifier:
         calls: list[dict[str, Any]] = []  # the judge calls, for the report
         computations: list[dict[str, Any]] = []  # the numbers of each computation and where they come from
         answer, fixes = draft, []
-        if self.cfg.record_check or self.cfg.claim_judge:  # else no claim stage: the draft goes on as it is
+        if (self.cfg.record_check or self.cfg.claim_judge) and subjects:  # else no claim stage: the draft goes on
             checking = self._check_claims(question, draft, sources, claims, calls, list(calculated), computations)
             try:
                 async for line in checking:

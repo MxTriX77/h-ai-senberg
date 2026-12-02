@@ -18,7 +18,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -26,6 +26,9 @@ from .config import Config
 from .llm import LLMClient, UpstreamError, estimate_tokens
 from .stages import CHECK, stage
 from .verifier import _say, complete, fix_arithmetic, run_checkers
+
+if TYPE_CHECKING:  # router.py imports this module
+    from .router import Route
 
 log = logging.getLogger(__name__)
 
@@ -400,8 +403,12 @@ class Evidence:
             room = {tb.field: tb.max_tokens, **room}
         self.item_request = {**room, **self.cfg.item_request}  # without the field: the old setup, model's max_tokens
 
-    def triggered(self, question: str) -> list[tuple[str, str]]:
-        """The items the last user message lists, when there are enough to run the ledger; else []."""
+    def triggered(self, question: str, route: Route | None = None) -> list[tuple[str, str]]:
+        """The items the last user message lists, when there are enough to run the ledger; else []. `route`: the
+        answer's applying route, None without one; a route that may not start a ledger (Route.may_start_ledger, an
+        audit only) gives []."""
+        if route is not None and not route.may_start_ledger():
+            return []
         items = listed_items(question, self.cfg.min_items)
         return items if len(items) >= self.cfg.min_items else []
 

@@ -7,7 +7,7 @@ classification is the model's: the prompt and every text around it live in the c
 sources cover is read from the store and the tool texts. A failed call, one that does not fit the context or a reply
 that is not a route gives `routing.fallback` as a whole, with the reason. The loop records the route (agent.py) and,
 with `routing.apply`, gives the reasoner the prompt parts the route meets (`Route.meets`) and the tools it keeps
-(`Route.keeps`).
+(`Route.keeps`), and runs the checks the route needs (`Route.checks_claims`, `Route.may_start_ledger`).
 """
 
 from __future__ import annotations
@@ -70,6 +70,16 @@ class Route:
         """The tools of `tools` (the ones the configuration offers) this route is offered: the knowledge tools when
         it needs the sources, calculate and compute when it needs calculation; none for chat."""
         return [t for t in tools if self.meets("calculation" if t["function"]["name"] in CALC_TOOLS else "sources")]
+
+    def checks_claims(self) -> bool:
+        """Whether the checks that belong to the store's subjects run on the answer (the domain checkers and the
+        claim stage: the record check, the claim judge, the re-search and its second judge call): when the route
+        needs the sources."""
+        return self.sources
+
+    def may_start_ledger(self) -> bool:
+        """Whether a list in the message may start the evidence ledger: for an audit only."""
+        return self.request_type == "audit"
 
 
 def read_route(reply: str) -> tuple[Route | None, str]:
