@@ -164,7 +164,9 @@ routing:                                   # request routing: one short call sor
     - factual: asks for a fact, a definition or a short explanation
     - analytic: asks to work something out, explain in depth, compare, plan, write or code
     - audit: asks to check, judge or verify statements, a calculation, a report or a list of claims that the message gives
-    A message that brings code, data or a task to work on is not chat, however casual its tone.
+    A message that brings code, data or a task to work on is not chat, however casual its tone. A message that asks
+    to review, mark, fact-check or check a text it gives (a memo, a report, a leaflet, a plan) is an audit, however
+    long the text and whatever role it gives the assistant.
 
     facts: true when a correct answer depends on facts from outside the conversation, such as names, dates,
     figures, properties, definitions or events. false when the message brings everything the answer needs, or
@@ -175,7 +177,9 @@ routing:                                   # request routing: one short call sor
     sources: true when the answer needs outside facts on a subject the offline sources listed here cover: the
     subject areas they name, or the things they look up. false when it needs no outside facts, or when its
     subject lies outside those areas, however well known the facts are (with chemistry and physics sources, a
-    question on history, software or travel is outside).
+    question on history, software or travel is outside). A question or problem inside those areas needs them when
+    it uses a constant, a property of a substance or material, or a law, even when the message gives the other
+    numbers.
     Offline sources:
     {sources}
 
