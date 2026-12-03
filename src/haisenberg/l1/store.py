@@ -217,6 +217,7 @@ KIND_BY_USE = {
 
 MOLAR_MASS_NOTE = "molar mass computed from the PubChem formula with IUPAC standard atomic weights"
 _CID = re.compile(r"^\s*(?:cid\s*:?\s*)?(\d+)\s*$", re.I)
+_NAME_STOPWORDS = frozenset("a an and at by for in of on the to".split())  # not content words of a constant's name
 
 
 @dataclass
@@ -411,7 +412,8 @@ class L1Store:
         ).fetchall()
 
     def lookup_constant(self, query: str, k: int = 5) -> list[ConstantRecord]:
-        """Exact (case-insensitive) name first, then names containing every query word, shortest first."""
+        """Exact (case-insensitive) name first, then names containing every query word, shortest first; when
+        neither finds one, the names nearest the query (_near_constants)."""
         q = " ".join(query.split())
         words = q.lower().split()
         if not words:
@@ -423,6 +425,8 @@ class L1Store:
             f"SELECT {cols} FROM constant WHERE {where} AND name <> ? ORDER BY length(name), name LIMIT ?",
             (*words, q, k),
         ).fetchall()
+        if not rows:
+            rows = self._near_constants(cols, words, k)
         return [
             ConstantRecord(
                 name=name,
@@ -437,6 +441,28 @@ class L1Store:
             )
             for name, value, value_text, unc, unit, exact, truncated, sid in rows[:k]
         ]
+
+    def _near_constants(self, cols: str, words: list[str], k: int) -> list[tuple]:
+        """Names holding all but one, and at least two, of the query's content words (a trailing 's and the words
+        in _NAME_STOPWORDS dropped) and at most one content word of their own that the query lacks, most query
+        words first, then shortest: a common name that CODATA words otherwise ("ideal gas constant": "molar gas
+        constant"; "acceleration due to gravity": "standard acceleration of gravity"; "planck's constant"; "mass of
+        the electron"). Two content words must both be there, so "speed of sound" does not get the speed of light;
+        a name with more of its own is another quantity ("charge of electron" is not "electron charge to mass
+        quotient")."""
+        content = {re.sub(r"['’]s$", "", w) for w in words} - _NAME_STOPWORDS - {""}
+        if len(content) < 2:
+            return []
+        need = max(2, len(content) - 1)
+        near = []
+        for row in self.con.execute(f"SELECT {cols} FROM constant").fetchall():
+            name = row[0].lower()
+            held = sum(w in name for w in content)
+            own = {n for n in set(re.findall(r"[^\W\d_]+", name)) - _NAME_STOPWORDS
+                   if not any(n in w or w in n for w in content)}
+            if held >= need and len(own) <= 1:
+                near.append((-held, len(row[0]), row[0], row))
+        return [row for *_, row in sorted(near)[:k]]
 
     def lookup_compound(self, query: str, k: int = 5) -> list[CompoundRecord]:
         """By CID (`2519`, `CID 2519`), then by normalized name/synonym/CAS, then by formula (Hill order)."""

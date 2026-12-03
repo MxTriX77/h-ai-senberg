@@ -39,6 +39,23 @@ def test_partial_words_shortest_first(built_store):
     assert "proton-electron mass ratio" in names
 
 
+@pytest.mark.parametrize("query, first", [
+    ("ideal gas constant", "molar gas constant"),  # all but one of three content words
+    ("planck's constant", "Planck constant"),  # a possessive
+    ("mass of the electron", "electron mass"),  # stop words between
+])
+def test_near_names_when_no_name_holds_every_word(built_store, query, first):
+    assert L1Store(built_store).lookup_constant(query)[0].name == first
+
+
+@pytest.mark.parametrize("query", [
+    "speed of sound",  # two content words must both be in the name
+    "the energy of an electron",  # "electron mass energy equivalent" has two words of its own: another quantity
+])
+def test_near_names_stay_near(built_store, query):
+    assert L1Store(built_store).lookup_constant(query) == []
+
+
 def test_no_match_and_empty_query(built_store):
     store = L1Store(built_store)
     assert store.lookup_constant("flux capacitor") == []
