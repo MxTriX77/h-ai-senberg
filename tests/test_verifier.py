@@ -1791,6 +1791,33 @@ def test_scientific_and_russian_results():
     assert fixes[0]["stated"] == "3,80" and fixed.endswith("= 2.80 г")
 
 
+@pytest.mark.parametrize("draft, expected", [
+    ("**Total:** 1.5 + 3 + 1 + 0.25 = **6.5 hours** ✓", "**Total:** 1.5 + 3 + 1 + 0.25 = **5.8 hours** ✓"),
+    ("Total: 1.5 + 3 + 1 + 0.25 = **6.5** hours", "Total: 1.5 + 3 + 1 + 0.25 = **5.8** hours"),
+    ("Cost: 3 × 4 = **$10**", "Cost: 3 × 4 = **$12**"),
+])
+def test_bold_results_are_checked(draft, expected):  # Markdown bold may open the stated result (arithmetic-bold-results)
+    fixed, fixes, checked = fix_arithmetic(draft, 0.005)
+    assert fixed == expected and len(fixes) == 1 and checked == 1
+
+
+@pytest.mark.parametrize("draft", [
+    "- Months to save $18,912 at $600/month: $18,912 / $600 = **31.5 months**",
+    "**Total:** 5.5 + 0.25 + 0.5 = **6 hours** ✓",  # 6.25 written as 6: within half a unit of the last digit
+])
+def test_right_bold_result_stays(draft):
+    fixed, fixes, checked = fix_arithmetic(draft, 0.005)
+    assert fixed == draft and fixes == [] and checked == 1
+
+
+def test_contrasted_result_stays():  # an audit row sets the stated figure against the right one (arithmetic-bold-results)
+    draft = ("| **3.** Monthly revenue | 26 days × $540 = **$16,200** | 26 × $540 = **$14,040** | Off by $2,160 |\n"
+             "Revenue: 26 × $540 = $16,200 per month.")
+    fixed, fixes, checked = fix_arithmetic(draft, 0.005)
+    assert [f.get("note", "") for f in fixes] == ["the line states the right value after it: a contrast, left as written", ""]
+    assert fixed.splitlines()[0] == draft.splitlines()[0] and fixed.endswith("= $14040 per month.") and checked == 3
+
+
 # c01: a result in another SI prefix of its chain is not wrong; grouped numbers are one number.
 @pytest.mark.parametrize("draft", [
     "P = 1000 × 9.81 × 0.04 × 6 W = 2.35 kW",

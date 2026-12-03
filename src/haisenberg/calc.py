@@ -130,7 +130,8 @@ _OPERAND = rf"[-+]?{_OPEN}*[-+]?{_NUM}(?:{_UNIT})?(?:\s*\))*(?:{_UNIT})?"
 _OP = r"\s*(?:\*\*|[-+*/])\s*"
 _EXPR = re.compile(rf"(?<![\w.,]){_OPERAND}(?:{_OP}{_OPERAND})+\s*$")
 _EQUALS = re.compile(r"(?<![<>=!≤≥])=(?![=>])")
-_RESULT_LEAD = re.compile(r"[ \t]*(?:\\[,;! ]|[$])?[ \t]*\{?[ \t]*")
+_RESULT_LEAD = re.compile(  # "= **6.5 hours**", "= **$12**": Markdown bold may open the result, as on the left side
+    r"[ \t]*(?:\*\*)?[ \t]*(?:\\[,;! ]|[$])?[ \t]*\{?[ \t]*")
 _NEXT_OP = re.compile(  # after a stated result, maybe its % or unit, an operator: "= 0.0500 L × 1.50", "= 2.0 \times"
     rf"[ \t]*(?:%|(?:\\[,;! ]|[ \t])*(?:\\(?:text|mathrm)\s*\{{[^{{}}\n]*\}}|[{_UNIT_CHARS}][{_UNIT_CHARS}·⋅/^\d.-]*+))?"
     r"[ \t]*(?:[×/·÷+^−-]|\*(?!\*)|\\(?:times|cdot|div|frac|ln|log|sqrt)\b)(?!\s*$)")

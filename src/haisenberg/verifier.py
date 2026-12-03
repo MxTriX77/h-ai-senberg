@@ -478,6 +478,8 @@ def fix_arithmetic(draft: str, rel_tol: float, prefixes: bool = True, task: str 
         fix = {"expression": a.expression, "stated": draft[start:end], "fixed": _format(right, n), "at": (start, end)}
         if (a.expression, n.value) in in_task and all(mask[start:end]):
             fix["note"] = "quoted from the task, left as written"
+        elif _contrasted(draft, end, a, decimal_comma, rel_tol):
+            fix["note"] = "the line states the right value after it: a contrast, left as written"
         elif max_change and "/" in a.expression and any(
                 lhs and abs(v - 1 / lhs) <= max(half, rel_tol / abs(lhs)) for lhs in (a.fraction, a.plain)
                 for v, half in stated):  # "€1224 / €4200 = 3.43 years" meant 4200 / 1224
@@ -492,6 +494,22 @@ def fix_arithmetic(draft: str, rel_tol: float, prefixes: bool = True, task: str 
         if "note" not in f:
             draft = draft[:start] + f["fixed"] + draft[end:]
     return draft, fixes, checked
+
+
+_OPERATOR_BEFORE = re.compile(r"(?:[-+−×/÷·]|(?<!\*)\*(?!\*)|\\times|\\cdot)[ \t]*(?:\*\*)?[ \t]*[$€£¥₹₽]?[ \t]*$")
+_OPERATOR_AFTER = re.compile(r"[ \t]*(?:\*\*)?[ \t]*(?:[-+−×÷·]|\*(?!\*)|\\times|\\cdot)")
+
+
+def _contrasted(draft: str, end: int, a: Any, decimal_comma: bool, rel_tol: float) -> bool:
+    """The rest of the line after a wrong stated result (ending at `end`) writes the value its expression gives as a
+    figure of its own, not as an operand of a further step: an audit row `26 days × $540 = **$16,200** |
+    26 × $540 = **$14,040** | off by $2,160` sets the stated figure against the right one, and a fix would make the row
+    contradict itself. (`= 3.80 g, so 5.00 − 2.80 = 2.20 g` carries the right value on: that is no contrast.)"""
+    stop = draft.find("\n", end)
+    rest = _decimal_points(draft[end : len(draft) if stop < 0 else stop], decimal_comma)
+    return any(abs(m.value - lhs) <= max(m.half, rel_tol * abs(lhs))
+               and not _OPERATOR_BEFORE.search(rest[: m.start]) and not _OPERATOR_AFTER.match(rest, m.end)
+               for m in read_numbers(rest) for lhs in (a.fraction, a.plain))
 
 
 def _written_results(text: str, decimal_comma: bool, strict: bool, latex: bool = False) -> set[tuple[str, float]]:
